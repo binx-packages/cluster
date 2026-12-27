@@ -1,0 +1,441 @@
+/*
+  agree.bx: how servers agree on one list of changes, in one order (Raft,
+  as etcd and Consul do it).
+
+  One server leads. It sends each change to the others, and a change counts
+  once more than half have it: any later leader needs votes from more than
+  half too, so at least one voter knows it. That's why three servers survive
+  the loss of one, and five of two.
+
+  This file only decides. It has no network, clock or disk: the caller gives
+  it messages (`receive`) and time (`tick`), then keeps what changed on disk
+  BEFORE sending what's in `out`.
+*/
+
+enum Role {
+  Follower
+  Asking // would it win? Asked before a real vote, so a server that was cut off disturbs nobody
+  Candidate
+  Leader
+}
+
+enum Kind {
+  WouldYou
+  WouldYouAnswer
+  Vote
+  VoteAnswer
+  Append
+  AppendAnswer
+  Install
+}
+
+type Entry {
+  term: Int
+  data: Bytes
+}
+
+type Message {
+  kind: Kind
+  from: Int
+  to: Int
+  term: Int
+  ok: Bool = false
+  index: Int = 0 // Append: the entry before the new ones. Answer: the last one they share
+  index_term: Int = 0
+  commit: Int = 0
+  round: Int = 0
+  entries: List[Entry] = []
+  snapshot: Bytes? = none
+}
+
+type Raft {
+  me: Int
+  size: Int
+  chance: Int // decides how long this server waits: different on each one
+  election: Int = 10 // ticks without a leader before asking for votes
+  beat: Int = 2 // ticks between a leader's signs of life
+  batch: Int = 256 // entries in one message
+
+  // Kept on disk.
+  term: Int = 0
+  voted: Int = -1
+  base: Int = 0 // the last entry the snapshot holds
+  base_term: Int = 0
+  snapshot: Bytes? = none
+  log: List[Entry] = [] // log[0] is entry base + 1
+
+  // Known again after a restart.
+  commit: Int = 0
+  role: Role = Follower
+  leader: Int = -1
+  quiet: Int = 0
+  wait: Int = 10
+  votes: List[Bool] = []
+  next: List[Int] = []
+  matched: List[Int] = []
+  busy: List[Bool] = [] // sent, not answered yet
+  heard: List[Bool] = []
+  rounds: List[Int] = [] // the last round each server answered
+  round: Int = 0
+  proposed: Int = 0 // where the last `propose` went; 0: this server doesn't lead
+  out: List[Message] = []
+
+  fn last(self) -> Int {
+    self.base + self.log.len()
+  }
+
+  // The term of an entry; -1 when this server doesn't have it (any more).
+  fn term_at(self, index: Int) -> Int {
+    if index == self.base {
+      return self.base_term
+    }
+    if index < self.base or index > self.last() {
+      return -1
+    }
+    self.log[index - self.base - 1].term
+  }
+
+  fn entry(self, index: Int) -> Entry {
+    self.log[index - self.base - 1]
+  }
+
+  fn majority(self) -> Int {
+    self.size / 2 + 1
+  }
+
+  // The newest round more than half have answered: whoever asked for a read
+  // in that round or before knows this server still led.
+  fn confirmed(self) -> Int {
+    var all = self.rounds
+    all.sort()
+    all[self.size - self.majority()]
+  }
+
+  // Has a leader committed something of its own term? Before that, it can't
+  // know which older entries count.
+  fn settled(self) -> Bool {
+    self.role == Leader and self.term_at(self.commit) == self.term
+  }
+
+  // ================================================================ time
+
+  var fn tick(self) {
+    self.quiet += 1
+    if self.role == Leader {
+      if self.quiet % self.beat == 0 {
+        self.signs()
+      }
+      if self.quiet >= self.election {
+        self.still_leads()
+      }
+      return
+    }
+    if self.quiet >= self.wait {
+      self.ask()
+    }
+  }
+
+  // A sign of life to everyone, with whatever each one misses.
+  var fn signs(self) {
+    self.round += 1
+    self.rounds[self.me] = self.round
+    for to in 0..self.size {
+      if to != self.me {
+        self.send_entries(to)
+      }
+    }
+  }
+
+  // A leader that more than half stopped answering isn't sure of anything.
+  var fn still_leads(self) {
+    var n = 0
+    for h in self.heard {
+      if h {
+        n += 1
+      }
+    }
+    if n < self.majority() {
+      self.follow(self.term, -1)
+      return
+    }
+    self.quiet = 0
+    self.heard = List.filled(self.size, false)
+    self.heard[self.me] = true
+  }
+
+  // ================================================================ votes
+
+  // How long to wait for a leader: between one and two elections' time.
+  var fn new_wait(self) {
+    self.quiet = 0
+    self.chance = self.chance * 1_103_515_245 + 12_345 & 2_147_483_647
+    self.wait = self.election + self.chance / 65_536 % self.election
+  }
+
+  var fn follow(self, term: Int, leader: Int) {
+    if term > self.term {
+      self.term = term
+      self.voted = -1
+    }
+    self.role = Follower
+    self.leader = leader
+    self.new_wait()
+  }
+
+  var fn ask(self) {
+    self.role = Asking
+    self.leader = -1
+    self.ask_all(WouldYou, self.term + 1)
+  }
+
+  var fn stand(self) {
+    self.role = Candidate
+    self.term += 1
+    self.voted = self.me
+    self.ask_all(Vote, self.term)
+  }
+
+  var fn ask_all(self, kind: Kind, term: Int) {
+    self.new_wait()
+    self.votes = List.filled(self.size, false)
+    self.votes[self.me] = true
+    for to in 0..self.size {
+      if to != self.me {
+        self.out.push(Message(kind: kind, from: self.me, to: to, term: term, index: self.last(), index_term: self.term_at(self.last())))
+      }
+    }
+  }
+
+  // Only who has everything that may count can lead.
+  fn as_new(self, m: Message) -> Bool {
+    let mine = self.term_at(self.last())
+    m.index_term > mine or m.index_term == mine and m.index >= self.last()
+  }
+
+  var fn asked(self, m: Message) {
+    var yes = false
+    if m.kind == WouldYou {
+      // While a leader gives signs of life, nobody else is needed.
+      let alone = self.role != Leader and (self.leader == -1 or self.quiet >= self.election)
+      yes = m.term > self.term and alone and self.as_new(m)
+    } else {
+      yes = (self.voted == -1 or self.voted == m.from) and self.as_new(m)
+      if yes {
+        self.voted = m.from
+        self.quiet = 0
+      }
+    }
+    let kind = m.kind == WouldYou ? WouldYouAnswer : VoteAnswer
+    self.out.push(Message(kind: kind, from: self.me, to: m.from, term: yes ? m.term : self.term, ok: yes))
+  }
+
+  var fn counted(self, m: Message) {
+    let first = m.kind == WouldYouAnswer
+    let current = first ? self.role == Asking and m.term == self.term + 1 : self.role == Candidate
+    if not m.ok or not current {
+      return
+    }
+    self.votes[m.from] = true
+    var n = 0
+    for v in self.votes {
+      if v {
+        n += 1
+      }
+    }
+    if n < self.majority() {
+      return
+    }
+    if first {
+      self.stand()
+    } else {
+      self.lead()
+    }
+  }
+
+  var fn lead(self) {
+    self.role = Leader
+    self.leader = self.me
+    self.quiet = 0
+    self.next = List.filled(self.size, self.last() + 1)
+    self.matched = List.filled(self.size, 0)
+    self.busy = List.filled(self.size, false)
+    self.rounds = List.filled(self.size, 0)
+    self.round = 0
+    self.heard = List.filled(self.size, false)
+    self.heard[self.me] = true
+    // An empty entry of its own term: once it counts, so does all before it.
+    self.log.push(Entry(self.term, "".to_bytes()))
+    self.matched[self.me] = self.last()
+    self.signs()
+  }
+
+  // ================================================================ entries
+
+  // Adds a change to the list, if this server leads (`proposed` says where).
+  var fn propose(self, data: Bytes) {
+    self.proposed = 0
+    if self.role != Leader {
+      return
+    }
+    self.log.push(Entry(self.term, data))
+    self.proposed = self.last()
+    self.matched[self.me] = self.last()
+    for to in 0..self.size {
+      if to != self.me and not self.busy[to] {
+        self.send_entries(to)
+      }
+    }
+  }
+
+  var fn send_entries(self, to: Int) {
+    self.busy[to] = true
+    let before = self.next[to] - 1
+    if before < self.base {
+      // It misses entries that are only in the snapshot by now.
+      self.out.push(Message(kind: Install, from: self.me, to: to, term: self.term, index: self.base, index_term: self.base_term, round: self.round, snapshot: self.snapshot))
+      return
+    }
+    let from = before - self.base
+    let until = from + self.batch < self.log.len() ? from + self.batch : self.log.len()
+    self.out.push(Message(kind: Append, from: self.me, to: to, term: self.term, index: before, index_term: self.term_at(before), commit: self.commit, round: self.round, entries: self.log.slice(from, until)))
+  }
+
+  var fn answer(self, m: Message, ok: Bool, index: Int) {
+    self.out.push(Message(kind: AppendAnswer, from: self.me, to: m.from, term: self.term, ok: ok, index: index, round: m.round))
+  }
+
+  var fn append(self, m: Message) {
+    self.follow(m.term, m.from)
+    if m.index < self.commit {
+      self.answer(m, true, self.commit) // all of that is settled here
+      return
+    }
+    if self.term_at(m.index) != m.index_term {
+      // Skip the whole term they disagree on, not one entry at a time.
+      var share = m.index - 1 < self.last() ? m.index - 1 : self.last()
+      let wrong = self.term_at(m.index)
+      while share > self.commit and self.term_at(share) == wrong {
+        share -= 1
+      }
+      self.answer(m, false, share)
+      return
+    }
+    var at = m.index
+    for e in m.entries {
+      at += 1
+      if self.term_at(at) != e.term {
+        self.log.truncate(at - self.base - 1)
+        self.log.push(e)
+      }
+    }
+    let known = m.commit < at ? m.commit : at
+    if known > self.commit {
+      self.commit = known
+    }
+    self.answer(m, true, at)
+  }
+
+  var fn install(self, m: Message) {
+    self.follow(m.term, m.from)
+    if m.index > self.commit {
+      let rest = self.term_at(m.index) == m.index_term
+      self.log = rest ? self.log.slice(m.index - self.base, self.log.len()) : []
+      self.base = m.index
+      self.base_term = m.index_term
+      self.snapshot = m.snapshot
+      self.commit = m.index
+    }
+    self.answer(m, true, self.commit)
+  }
+
+  var fn answered(self, m: Message) {
+    if self.role != Leader {
+      return
+    }
+    let who = m.from
+    self.heard[who] = true
+    self.busy[who] = false
+    if m.round > self.rounds[who] {
+      self.rounds[who] = m.round
+    }
+    if m.ok {
+      if m.index > self.matched[who] {
+        self.matched[who] = m.index
+        self.next[who] = m.index + 1
+        self.count()
+      }
+    } else if m.index + 1 < self.next[who] {
+      self.next[who] = m.index < self.matched[who] ? self.matched[who] + 1 : m.index + 1
+    }
+    if not self.busy[who] and self.next[who] <= self.last() {
+      self.send_entries(who)
+    }
+  }
+
+  // What more than half have, counts. Only entries of the leader's own term
+  // are counted: an older one could still be replaced (Raft, 5.4.2).
+  var fn count(self) {
+    var all = self.matched
+    all.sort()
+    let most = all[self.size - self.majority()]
+    if most > self.commit and self.term_at(most) == self.term {
+      self.commit = most
+      self.signs()
+    }
+  }
+
+  // Entries up to `index` are in `snapshot`: they can go.
+  var fn compact(self, index: Int, snapshot: Bytes) {
+    if index <= self.base or index > self.commit {
+      return
+    }
+    let term = self.term_at(index)
+    self.log = self.log.slice(index - self.base, self.log.len())
+    self.base = index
+    self.base_term = term
+    self.snapshot = snapshot
+  }
+
+  // ================================================================ messages
+
+  var fn receive(self, m: Message) {
+    // `WouldYou` speaks of a term that doesn't exist yet, and so does a yes to it.
+    let maybe = m.kind == WouldYou or m.kind == WouldYouAnswer and m.ok
+    if m.term > self.term and not maybe {
+      self.follow(m.term, -1)
+    }
+    if m.term < self.term {
+      // The answer tells an old leader, or candidate, which term it is.
+      if m.kind == Append or m.kind == Install {
+        self.answer(m, false, 0)
+      } else if m.kind == WouldYou or m.kind == Vote {
+        let kind = m.kind == WouldYou ? WouldYouAnswer : VoteAnswer
+        self.out.push(Message(kind: kind, from: self.me, to: m.from, term: self.term))
+      }
+      return
+    }
+    match m.kind {
+      WouldYou -> self.asked(m)
+      Vote -> self.asked(m)
+      WouldYouAnswer -> self.counted(m)
+      VoteAnswer -> self.counted(m)
+      Append -> self.append(m)
+      Install -> self.install(m)
+      AppendAnswer -> self.answered(m)
+    }
+  }
+}
+
+// A server as it starts, with what its disk kept (the snapshot counts already).
+fn started(kept: Raft) -> Raft {
+  var r = Raft(me: kept.me, size: kept.size, chance: kept.chance, election: kept.election, beat: kept.beat, batch: kept.batch)
+  r.term = kept.term
+  r.voted = kept.voted
+  r.base = kept.base
+  r.base_term = kept.base_term
+  r.snapshot = kept.snapshot
+  r.log = kept.log
+  r.commit = kept.base
+  r.new_wait()
+  r
+}

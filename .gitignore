@@ -1,0 +1,6 @@
+/binx.lock
+/.binx/
+/examples/binx.lock
+/examples/.binx/
+/.compiler/
+/.test-dbs/
