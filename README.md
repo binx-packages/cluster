@@ -36,7 +36,7 @@ What it does, in short:
 - **Servers that come and go** while everything runs: `team.add`, `team.remove`.
 - **Encrypted**: every message, with a key the servers share. What someone records today stays closed to a quantum computer later (ML-KEM-768).
 - **On disk**: what was answered is on the disks of more than half of the servers.
-- **Tested by breaking it**: random histories of crashes, cut networks, lost disks and wrong clocks, which a seed plays again exactly.
+- **Tested by breaking it**: random histories of crashes, cut networks, lost disks, disks that stand still and wrong clocks, which a seed plays again exactly.
 
 A whole program to try on one computer: [examples/cafe.bx](examples/cafe.bx).
 
@@ -224,18 +224,18 @@ Three servers as three parts of one program, on an Apple M1 with one disk, again
 
 | Called on | | cluster | etcd |
 |---|---|---|---|
-| the leader | `set`, one after another | 79 | 73 |
-| | `set`, 100 at once | 3,147 | 2,428 |
-| | `get`, 100 at once | 384,615 | 73,855 |
-| | `nearby`, 100 at once | 1,111,111 | 102,204 |
-| | `lock`, 100 at once | 2,192 | 1,191 |
-| another server | `set`, one after another | 71 | 78 |
-| | `set`, 100 at once | 2,464 | 1,804 |
-| | `get`, 100 at once | 263,157 | 69,593 |
-| | `nearby`, 100 at once | 1,515,151 | 102,726 |
-| | `lock`, 100 at once | 2,797 | 910 |
+| the leader | `set`, one after another | 75 | 71 |
+| | `set`, 100 at once | 3,147 | 2,387 |
+| | `get`, 100 at once | 370,370 | 75,756 |
+| | `nearby`, 100 at once | 1,470,588 | 101,661 |
+| | `lock`, 100 at once | 2,141 | 1,206 |
+| another server | `set`, one after another | 72 | 75 |
+| | `set`, 100 at once | 2,411 | 1,793 |
+| | `get`, 100 at once | 253,164 | 67,949 |
+| | `nearby`, 100 at once | 1,449,275 | 102,473 |
+| | `lock`, 100 at once | 2,894 | 884 |
 
-The whole run took 5.4 seconds of processor time and 29 MB of memory with cluster, 21.1 seconds and 100 MB with etcd, although cluster made five times as many `nearby` reads.
+The whole run took 5.3 seconds of processor time and 27 MB of memory with cluster, 20.9 seconds and 102 MB with etcd, although cluster made five times as many `nearby` reads.
 
 What to know about these numbers: etcd was called through its own client, as programs do, which costs a trip over the network inside the computer, while cluster is part of the program. Its messages weren't encrypted, cluster's were. And a single `set` is the disk's speed: here three servers share one disk, and each waits about 4.5 ms until it has really written. With a disk each, both are faster.
 
