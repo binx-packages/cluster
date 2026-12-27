@@ -24,12 +24,15 @@ fn same(a: agree.Raft, b: agree.Raft) {
   assert_eq(b.base, a.base)
   assert_eq(b.base_term, a.base_term)
   assert_eq(b.log, a.log)
+  if a.base_voters != 0 {
+    assert_eq(b.base_voters, a.base_voters)
+  }
   let no = "(none)".to_bytes()
   assert_eq(b.snapshot ?? no, a.snapshot ?? no)
 }
 
 fn open(f: String) -> store.Store! {
-  store.open(f, "server 0 of shop", 3)
+  store.open(f, "server 0 of shop")
 }
 
 fn why(f: String) -> String {
@@ -58,12 +61,15 @@ fn test_a_new_folder_and_the_same_again() -> ! {
 fn test_votes_entries_and_peers_come_back() -> ! {
   let f = folder("back")
   var s = open(f)
+  assert(s.blank() and s.me == -1 and not s.known)
   var r = server()
   r.term = 4
   r.voted = 2
   s = s.keep(r)
-  s = s.met(1, "one".to_bytes())
-  r.log = [agree.Entry(3, data(1)), agree.Entry(4, data(2)), agree.Entry(4, "".to_bytes())]
+  s = s.met(1, "one".to_bytes(), "10.0.0.2:7400")
+  s = s.placed(2, true)
+  s = s.placed(2, true) // nothing new
+  r.log = [agree.Entry(3, data(1)), agree.Entry(4, data(2)), agree.Entry(4, "".to_bytes(), 11)]
   r.changed = 1
   s = s.keep(r)
   r.changed = 0
@@ -72,7 +78,10 @@ fn test_votes_entries_and_peers_come_back() -> ! {
 
   var again = open(f)
   same(r, again.raft(server()))
-  assert_eq(again.peers, ["".to_bytes(), "one".to_bytes(), "".to_bytes()])
+  assert_eq(again.peers, ["".to_bytes(), "one".to_bytes()])
+  assert_eq(again.addresses, ["", "10.0.0.2:7400"])
+  assert_eq(again.me, 2)
+  assert(again.known and not again.blank())
 
   // A new leader replaces what didn't count yet.
   r.term = 5
@@ -97,7 +106,7 @@ fn test_snapshots() -> ! {
   r.changed = 1
   r.commit = 10
   s = s.keep(r)
-  s = s.met(2, "two".to_bytes())
+  s = s.met(2, "two".to_bytes(), "10.0.0.3:7400")
   let long = fs.read_bytes("{f}/log")
   r.compact(7, "seven".to_bytes())
   r.changed = 0
@@ -118,6 +127,7 @@ fn test_snapshots() -> ! {
   // The snapshot came from another server, whose list was a different one.
   r.base = 9
   r.base_term = 3
+  r.base_voters = 5
   r.snapshot = "nine".to_bytes()
   r.log = []
   s = open(f)
@@ -223,7 +233,7 @@ fn test_another_servers_folder() -> ! {
   let f = folder("whose")
   let s = open(f)
   s.close()
-  match store.open(f, "server 1 of shop", 3) {
+  match store.open(f, "server 1 of shop") {
     ok(_) -> assert(false, "it opened")
     err(e) -> assert_eq(e.message.replace(f, "FOLDER"), "the folder \"FOLDER\" is of server 0 of shop, not of server 1 of shop")
   }

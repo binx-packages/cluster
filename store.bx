@@ -27,18 +27,23 @@ let STATE = 2 // the term and the vote
 let ENTRY = 3 // one entry: it replaces whatever was there from its place on
 let PEER = 4 // the folder another server had when they first met
 let MARK = 5 // everything before this place was on the disk
+let PLACE = 6 // which server of the team this is
 
 type Store {
   folder: String
   who: String // the team, its servers, and which of them this is
   disk: Bytes // a random name for this folder: an empty one is another server
   file: fs.File
+  me: Int = -1 // this server's place in the team; -1: not known yet
+  known: Bool = false // every other server had written down this folder's name
   size: Int = 0 // bytes in the log, all of them synced
-  peers: List[Bytes] = [] // empty: not met yet
+  peers: List[Bytes] = [] // the others' folders; empty: not met yet
+  addresses: List[String] = []
   term: Int = 0
   voted: Int = -1
   base: Int = 0
   base_term: Int = 0
+  base_voters: Int = 0
   snapshot: Bytes? = none
   log: List[agree.Entry] = [] // only what `open` found
   batch: List[Byte] = []
@@ -64,11 +69,37 @@ type Store {
   }
 
   // Remembers another server's folder, before the first yes to it.
-  fn met(self, who: Int, disk: Bytes) -> Store! {
+  fn met(self, who: Int, disk: Bytes, address: String) -> Store! {
     var s = self
-    s.peers[who] = disk
-    s.add(peer(who, disk))
+    s.meet(who, disk, address)
+    s.add(peer(who, disk, address))
     s.sync()
+  }
+
+  private var fn meet(self, who: Int, disk: Bytes, address: String) {
+    while self.peers.len() <= who {
+      self.peers.push("".to_bytes())
+      self.addresses.push("")
+    }
+    self.peers[who] = disk
+    self.addresses[who] = address
+  }
+
+  // This server's place, and whether all the others know this folder.
+  fn placed(self, me: Int, known: Bool) -> Store! {
+    if me == self.me and known == self.known {
+      return self
+    }
+    var s = self
+    s.me = me
+    s.known = known
+    s.add(place(me, known))
+    s.sync()
+  }
+
+  // Nothing happened here yet.
+  fn blank(self) -> Bool {
+    self.term == 0 and self.voted == -1 and self.base == 0 and self.log.len() == 0
   }
 
   // Older entries are in a snapshot now: it's written, then a shorter log.
@@ -78,6 +109,7 @@ type Store {
     var w = wire.Writer()
     w.int(r.base)
     w.int(r.base_term)
+    w.int(r.base_voters)
     w.bytes(r.snapshot ?? "".to_bytes())
     replace(self.folder, "snapshot", record(w.done()))
     self.file.close()
@@ -86,6 +118,7 @@ type Store {
     s.voted = r.voted
     s.base = r.base
     s.base_term = r.base_term
+    s.base_voters = r.base_voters
     s.fresh(r.log)
   }
 
@@ -94,9 +127,10 @@ type Store {
     var all: List[Byte] = []
     all.append(record(head(self.who, self.disk, self.base, self.base_term)))
     all.append(record(state(self.term, self.voted)))
+    all.append(record(place(self.me, self.known)))
     for i in 0..self.peers.len() {
       if self.peers[i].len() > 0 {
-        all.append(record(peer(i, self.peers[i])))
+        all.append(record(peer(i, self.peers[i], self.addresses[i])))
       }
     }
     for i in 0..log.len() {
@@ -144,6 +178,8 @@ type Store {
     s.base = r.n
     r.int()
     s.base_term = r.n
+    r.int()
+    s.base_voters = r.n
     r.bytes()
     s.snapshot = r.b
     s
@@ -179,15 +215,23 @@ type Store {
         s.term = n
         r.int()
         s.voted = r.n - 1
+      } else if kind == PLACE {
+        s.me = n - 1
+        r.int()
+        s.known = r.n == 1
       } else if kind == PEER {
         r.bytes()
-        s.peers[n] = r.b
+        let disk = r.b
+        r.bytes()
+        s.meet(n, disk, r.text())
       } else if kind == ENTRY {
         r.int()
         let term = r.n
+        r.int()
+        let voters = r.n
         r.bytes()
         s.log.truncate(n - before - 1)
-        s.log.push(agree.Entry(term, r.b))
+        s.log.push(agree.Entry(term, r.b, voters))
       }
       at = end
     }
@@ -211,6 +255,7 @@ type Store {
     r.voted = self.voted
     r.base = self.base
     r.base_term = self.base_term
+    r.base_voters = self.base_voters != 0 ? self.base_voters : start.base_voters
     r.snapshot = self.snapshot
     r.log = self.log
     agree.started(r)
@@ -220,13 +265,12 @@ type Store {
 // ================================================================ opening
 
 // What the folder holds; an empty one is a new server's. `who` says which
-// server of which team it is for, and `size` how many there are.
-fn open(folder: String, who: String, size: Int) -> Store! {
+// server of which team it is for.
+fn open(folder: String, who: String) -> Store! {
   fs.make_dir(folder)
   let path = "{folder}/log"
   // The file is opened by `fresh`, once it's there.
   var s = Store(folder: folder, who: who, disk: crypto.random_bytes(16), file: fs.File(-1, path))
-  s.peers = List.filled(size, "".to_bytes())
   if fs.exists("{folder}/snapshot") {
     s = s.read_snapshot(fs.read_bytes("{folder}/snapshot"))
   }
@@ -281,15 +325,25 @@ private fn entry(index: Int, e: agree.Entry) -> Bytes {
   w.int(ENTRY)
   w.int(index)
   w.int(e.term)
+  w.int(e.voters)
   w.bytes(e.data)
   w.done()
 }
 
-private fn peer(who: Int, disk: Bytes) -> Bytes {
+private fn place(me: Int, known: Bool) -> Bytes {
+  var w = wire.Writer()
+  w.int(PLACE)
+  w.int(me + 1)
+  w.bool(known)
+  w.done()
+}
+
+private fn peer(who: Int, disk: Bytes, address: String) -> Bytes {
   var w = wire.Writer()
   w.int(PEER)
   w.int(who)
   w.bytes(disk)
+  w.text(address)
   w.done()
 }
 

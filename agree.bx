@@ -27,11 +27,13 @@ enum Kind {
   Append
   AppendAnswer
   Install
+  Go // from a leader that leaves: lead now
 }
 
 type Entry {
   term: Int
   data: Bytes
+  voters: Int = 0 // from here on these servers count, one bit each; 0: as before
 }
 
 type Message {
@@ -46,6 +48,7 @@ type Message {
   round: Int = 0
   entries: List[Entry] = []
   snapshot: Bytes? = none
+  voters: Int = 0 // Install: who counts at that entry
 }
 
 type Raft {
@@ -62,8 +65,15 @@ type Raft {
   voted: Int = -1
   base: Int = 0 // the last entry the snapshot holds
   base_term: Int = 0
+  base_voters: Int = 0 // who counts at entry `base`
   snapshot: Bytes? = none
   log: List[Entry] = [] // log[0] is entry base + 1
+
+  // Who counts: the newest set in the list, whether it's settled or not,
+  // and the entry it's in. `listeners` get everything, and count for nothing.
+  voters: Int = 0
+  voters_at: Int = 0
+  listeners: Int = 0
 
   // Known again after a restart.
   commit: Int = 0
@@ -110,16 +120,84 @@ type Raft {
     self.log[index - self.base - 1]
   }
 
+  // Does server `who` count?
+  fn votes_of(self, who: Int) -> Bool {
+    self.voters >> who & 1 == 1
+  }
+
+  // Is there someone to send to?
+  fn reached(self, who: Int) -> Bool {
+    who != self.me and (self.voters | self.listeners) >> who & 1 == 1
+  }
+
   fn majority(self) -> Int {
-    self.size / 2 + 1
+    var n = 0
+    for i in 0..self.size {
+      if self.votes_of(i) {
+        n += 1
+      }
+    }
+    n / 2 + 1
+  }
+
+  // The biggest number that more than half of those who count have reached.
+  fn most(self, all: List[Int]) -> Int {
+    var some: List[Int] = []
+    for i in 0..self.size {
+      if self.votes_of(i) {
+        some.push(all[i])
+      }
+    }
+    some.sort()
+    some[some.len() - self.majority()]
+  }
+
+  // Can the servers that count be changed now? One change at a time, and
+  // only by a leader that has settled something itself.
+  fn steady(self) -> Bool {
+    self.settled() and self.voters_at <= self.commit
+  }
+
+  // Who counts, from the list as it is now.
+  var fn find_voters(self) {
+    self.voters = self.base_voters
+    self.voters_at = self.base
+    for i in 0..self.log.len() {
+      if self.log[i].voters != 0 {
+        self.voters = self.log[i].voters
+        self.voters_at = self.base + i + 1
+      }
+    }
+    self.grow(self.voters)
+  }
+
+  // Room for every server in `mask`.
+  var fn grow(self, mask: Int) {
+    while mask >> self.size != 0 {
+      self.size += 1
+      if self.role == Leader {
+        self.next.push(self.last() + 1)
+        self.matched.push(0)
+        self.busy.push(0)
+        self.told.push(0)
+        self.rounds.push(0)
+        self.heard.push(false)
+      } else if self.votes.len() > 0 {
+        self.votes.push(false)
+      }
+    }
+  }
+
+  // Who gets everything without counting.
+  var fn listen(self, mask: Int) {
+    self.listeners = mask
+    self.grow(mask)
   }
 
   // The newest round more than half have answered: whoever asked for a read
   // in that round or before knows this server still led.
   fn confirmed(self) -> Int {
-    var all = self.rounds
-    all.sort()
-    all[self.size - self.majority()]
+    self.most(self.rounds)
   }
 
   // Has a leader committed something of its own term? Before that, it can't
@@ -146,9 +224,13 @@ type Raft {
       }
       return
     }
-    if (self.quiet >= self.wait or self.size == 1) and self.voter {
+    if (self.quiet >= self.wait or self.alone()) and self.voter and self.votes_of(self.me) {
       self.ask()
     }
+  }
+
+  fn alone(self) -> Bool {
+    self.voters == 1 << self.me
   }
 
   // A sign of life to everyone, with whatever each one misses.
@@ -156,13 +238,30 @@ type Raft {
     self.round += 1
     self.rounds[self.me] = self.round
     for to in 0..self.size {
-      if to != self.me and self.busy[to] == 0 {
+      if self.reached(to) and self.busy[to] == 0 {
         self.send_entries(to)
-      } else if to != self.me {
+      } else if self.reached(to) {
         // It's still reading the last ones: only the sign. Everyone has the
         // same entry 0, so it says yes, with how far its list counts.
         self.out.push(Message(kind: Append, from: self.me, to: to, term: self.term, round: self.round))
       }
+    }
+  }
+
+  // This server is leaving: whoever has the most takes over, without the
+  // wait for a leader that is silent.
+  var fn hand_over(self) {
+    if self.role != Leader {
+      return
+    }
+    var best = -1
+    for i in 0..self.size {
+      if i != self.me and self.votes_of(i) and self.heard[i] and (best < 0 or self.matched[i] > self.matched[best]) {
+        best = i
+      }
+    }
+    if best >= 0 {
+      self.out.push(Message(kind: Go, from: self.me, to: best, term: self.term))
     }
   }
 
@@ -178,8 +277,8 @@ type Raft {
   // A leader that more than half stopped answering isn't sure of anything.
   var fn still_leads(self) {
     var n = 0
-    for h in self.heard {
-      if h {
+    for i in 0..self.size {
+      if self.heard[i] and self.votes_of(i) {
         n += 1
       }
     }
@@ -212,7 +311,7 @@ type Raft {
   }
 
   var fn ask(self) {
-    if self.size == 1 { // alone, as on a developer's computer
+    if self.alone() { // as on a developer's computer
       self.term += 1
       self.voted = self.me
       self.lead()
@@ -235,7 +334,7 @@ type Raft {
     self.votes = List.filled(self.size, false)
     self.votes[self.me] = true
     for to in 0..self.size {
-      if to != self.me {
+      if to != self.me and self.votes_of(to) {
         self.out.push(Message(kind: kind, from: self.me, to: to, term: term, index: self.last(), index_term: self.term_at(self.last())))
       }
     }
@@ -274,8 +373,8 @@ type Raft {
     }
     self.votes[m.from] = true
     var n = 0
-    for v in self.votes {
-      if v {
+    for i in 0..self.votes.len() {
+      if self.votes[i] and self.votes_of(i) {
         n += 1
       }
     }
@@ -311,15 +410,24 @@ type Raft {
 
   // Adds a change to the list, if this server leads (`proposed` says where).
   var fn propose(self, data: Bytes) {
+    self.propose_team(data, 0)
+  }
+
+  // The same, and from here on these are the servers that count. Only one
+  // may come or go at a time, and only when `steady()`.
+  var fn propose_team(self, data: Bytes, voters: Int) {
     self.proposed = 0
     if self.role != Leader {
       return
     }
-    self.log.push(Entry(self.term, data))
+    self.log.push(Entry(self.term, data, voters))
+    if voters != 0 {
+      self.find_voters()
+    }
     self.touched(self.last())
     self.proposed = self.last()
     for to in 0..self.size {
-      if to != self.me and self.busy[to] == 0 {
+      if self.reached(to) and self.busy[to] == 0 {
         self.send_entries(to)
       }
     }
@@ -331,7 +439,7 @@ type Raft {
     let before = self.next[to] - 1
     if before < self.base {
       // It misses entries that are only in the snapshot by now.
-      self.out.push(Message(kind: Install, from: self.me, to: to, term: self.term, index: self.base, index_term: self.base_term, round: self.round, snapshot: self.snapshot))
+      self.out.push(Message(kind: Install, from: self.me, to: to, term: self.term, index: self.base, index_term: self.base_term, round: self.round, snapshot: self.snapshot, voters: self.base_voters))
       return
     }
     let from = before - self.base
@@ -366,8 +474,12 @@ type Raft {
     for e in m.entries {
       at += 1
       if self.term_at(at) != e.term {
+        let same = e.voters == 0 and self.voters_at < at
         self.log.truncate(at - self.base - 1)
         self.log.push(e)
+        if not same {
+          self.find_voters()
+        }
         self.touched(at)
       }
     }
@@ -387,6 +499,8 @@ type Raft {
       self.base_term = m.index_term
       self.snapshot = m.snapshot
       self.commit = m.index
+      self.base_voters = m.voters
+      self.find_voters()
     }
     self.answer(m, true, self.commit)
   }
@@ -448,12 +562,13 @@ type Raft {
   // What more than half have, counts. Only entries of the leader's own term
   // are counted: an older one could still be replaced (Raft, 5.4.2).
   var fn count(self) {
-    var all = self.matched
-    all.sort()
-    let most = all[self.size - self.majority()]
+    let most = self.most(self.matched)
     if most > self.commit and self.term_at(most) == self.term {
       self.commit = most
       self.signs()
+      if self.steady() and not self.votes_of(self.me) {
+        self.follow(self.term, -1) // it led its own goodbye
+      }
     }
   }
 
@@ -463,6 +578,11 @@ type Raft {
       return
     }
     let term = self.term_at(index)
+    for i in self.base..index {
+      if self.log[i - self.base].voters != 0 {
+        self.base_voters = self.log[i - self.base].voters
+      }
+    }
     self.log = self.log.slice(index - self.base, self.log.len())
     self.base = index
     self.base_term = term
@@ -495,6 +615,11 @@ type Raft {
       Append -> self.append(m)
       Install -> self.install(m)
       AppendAnswer -> self.answered(m)
+      Go -> {
+        if self.voter and self.role != Leader {
+          self.stand()
+        }
+      }
     }
   }
 }
@@ -508,6 +633,8 @@ fn started(kept: Raft) -> Raft {
   r.base_term = kept.base_term
   r.snapshot = kept.snapshot
   r.log = kept.log
+  r.base_voters = kept.base_voters != 0 ? kept.base_voters : (1 << kept.size) - 1
+  r.find_voters()
   r.commit = kept.base
   r.new_wait()
   r

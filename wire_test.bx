@@ -17,7 +17,7 @@ fn random_number() -> Int {
 fn random_message(kind: agree.Kind) -> agree.Message {
   var entries: List[agree.Entry] = []
   for _ in 0..math.random_int(0, 5) {
-    entries.push(agree.Entry(random_number(), random_bytes(300)))
+    entries.push(agree.Entry(random_number(), random_bytes(300), random_number()))
   }
   var snapshot: Bytes? = none
   if math.random_int(0, 1) == 1 {
@@ -27,7 +27,7 @@ fn random_message(kind: agree.Kind) -> agree.Message {
 }
 
 fn test_every_message_comes_back_the_same() {
-  for kind in [agree.WouldYou, agree.WouldYouAnswer, agree.Vote, agree.VoteAnswer, agree.Append, agree.AppendAnswer, agree.Install] {
+  for kind in [agree.WouldYou, agree.WouldYouAnswer, agree.Vote, agree.VoteAnswer, agree.Append, agree.AppendAnswer, agree.Install, agree.Go] {
     for _ in 0..50 {
       let m = random_message(kind)
       match wire.read_message(wire.message(m)) {
@@ -57,7 +57,7 @@ fn test_a_part_of_a_message_is_none() {
 
 fn test_an_unknown_kind_is_none() {
   var data = wire.message(random_message(agree.Vote)).to_list()
-  data[0] = 7
+  data[0] = 9
   assert(not is_message(data.to_bytes()))
 }
 

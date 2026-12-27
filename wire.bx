@@ -104,6 +104,7 @@ private fn number_of(k: agree.Kind) -> Int {
     Append -> 4
     AppendAnswer -> 5
     Install -> 6
+    Go -> 7
   }
 }
 
@@ -116,6 +117,7 @@ private fn kind_of(n: Int) -> agree.Kind? {
     4 -> agree.Append
     5 -> agree.AppendAnswer
     6 -> agree.Install
+    7 -> agree.Go
     _ -> none
   }
 }
@@ -131,9 +133,11 @@ fn message(m: agree.Message) -> Bytes {
   w.int(m.index_term)
   w.int(m.commit)
   w.int(m.round)
+  w.int(m.voters)
   w.int(m.entries.len())
   for e in m.entries {
     w.int(e.term)
+    w.int(e.voters)
     w.bytes(e.data)
   }
   match m.snapshot {
@@ -150,19 +154,21 @@ fn message(m: agree.Message) -> Bytes {
 fn read_message(data: Bytes) -> agree.Message? {
   var r = reader(data)
   var v: List[Int] = []
-  for _ in 0..10 {
+  for _ in 0..11 {
     r.int()
     v.push(r.n)
   }
   var entries: List[agree.Entry] = []
-  for _ in 0..v[9] {
+  for _ in 0..v[10] {
     r.int()
     let term = r.n
+    r.int()
+    let voters = r.n
     r.bytes()
     if r.bad {
       return none
     }
-    entries.push(agree.Entry(term, r.b))
+    entries.push(agree.Entry(term, r.b, voters))
   }
   var snapshot: Bytes? = none
   r.int()
@@ -174,7 +180,7 @@ fn read_message(data: Bytes) -> agree.Message? {
     return none
   }
   match kind_of(v[0]) {
-    some(kind) -> agree.Message(kind: kind, from: v[1], to: v[2], term: v[3], ok: v[4] == 1, index: v[5], index_term: v[6], commit: v[7], round: v[8], entries: entries, snapshot: snapshot)
+    some(kind) -> agree.Message(kind: kind, from: v[1], to: v[2], term: v[3], ok: v[4] == 1, index: v[5], index_term: v[6], commit: v[7], round: v[8], voters: v[9], entries: entries, snapshot: snapshot)
     none -> none
   }
 }

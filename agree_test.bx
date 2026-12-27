@@ -39,6 +39,7 @@ type World {
     d.voted = r.voted
     d.base = r.base
     d.base_term = r.base_term
+    d.base_voters = r.base_voters
     d.snapshot = r.snapshot
     self.disks[i] = d
     var k = r
@@ -145,16 +146,35 @@ type World {
   }
 }
 
-fn world(n: Int) -> World {
+// `voters` of them count at first; the others only listen.
+fn world(n: Int, voters: Int) -> World {
   var all: List[agree.Raft] = []
   for i in 0..n {
-    all.push(agree.started(agree.Raft(me: i, size: n, chance: math.random_int(1, 1_000_000), batch: 3)))
+    all.push(awake(agree.Raft(me: i, size: n, chance: math.random_int(1, 1_000_000), batch: 3, base_voters: (1 << voters) - 1), n))
   }
   World(servers: all, disks: all, up: List.filled(n, true), cut: List.filled(n, false), seen: List.filled(n, 0))
 }
 
+fn awake(kept: agree.Raft, n: Int) -> agree.Raft {
+  var r = agree.started(kept)
+  r.listen((1 << n) - 1)
+  r
+}
+
 fn chaos(n: Int, steps: Int) {
-  var w = world(n)
+  chaos_with(n, n, steps)
+}
+
+fn count_bits(mask: Int) -> Int {
+  var n = 0
+  for i in 0..62 {
+    n += mask >> i & 1
+  }
+  n
+}
+
+fn chaos_with(n: Int, voters: Int, steps: Int) {
+  var w = world(n, voters)
   for _ in 0..steps {
     let i = math.random_int(0, n - 1)
     let what = math.random_int(1, 100)
@@ -169,7 +189,7 @@ fn chaos(n: Int, steps: Int) {
     } else if what == 21 {
       w.up[i] = false
     } else if what <= 23 and not w.up[i] {
-      w.servers[i] = agree.started(w.disks[i])
+      w.servers[i] = awake(w.disks[i], n)
       w.up[i] = true
     } else if what == 24 {
       w.cut[i] = not w.cut[i]
@@ -177,6 +197,20 @@ fn chaos(n: Int, steps: Int) {
       var r = w.servers[i]
       r.compact(w.seen[i], "as of {w.seen[i]}".to_bytes())
       w.servers[i] = r
+    } else if what <= 27 and voters < n and w.up[i] {
+      // One comes or goes; the leader itself too.
+      var r = w.servers[i]
+      let new = r.voters ^ 1 << math.random_int(0, n - 1)
+      if r.steady() and count_bits(new) > 1 {
+        r.propose_team("team {new}".to_bytes(), new)
+        w.servers[i] = r
+        w.collect(i)
+      }
+    } else if what == 28 and w.up[i] {
+      var r = w.servers[i]
+      r.hand_over()
+      w.servers[i] = r
+      w.collect(i)
     } else if what <= 30 and w.wire.len() > 0 {
       let at = math.random_int(0, w.wire.len() - 1)
       w.wire.remove_at(at)
@@ -208,6 +242,12 @@ fn test_three_servers_never_disagree() {
 fn test_five_servers_never_disagree() {
   for _ in 0..30 {
     chaos(5, 3_000)
+  }
+}
+
+fn test_servers_that_come_and_go() {
+  for _ in 0..60 {
+    chaos_with(5, 3, 3_000)
   }
 }
 
@@ -287,7 +327,7 @@ fn test_a_snapshot_replaces_entries_that_never_counted() {
 }
 
 fn test_a_leader_nobody_answers_stops_leading() {
-  var w = world(3)
+  var w = world(3, 3)
   w.calm()
   let l = w.leader()
   var r = w.servers[l]
@@ -302,7 +342,7 @@ fn test_a_leader_nobody_answers_stops_leading() {
 
 // One that was cut off comes back, and the others keep their leader.
 fn test_a_server_that_comes_back_disturbs_nobody() {
-  var w = world(3)
+  var w = world(3, 3)
   w.calm()
   let l = w.leader()
   let term = w.servers[l].term
@@ -323,7 +363,7 @@ fn test_a_server_that_comes_back_disturbs_nobody() {
 }
 
 fn test_a_read_is_sure_only_once_more_than_half_answered() {
-  var w = world(3)
+  var w = world(3, 3)
   w.calm()
   let l = w.leader()
   var r = w.servers[l]
@@ -343,7 +383,7 @@ fn test_an_old_leader_learns_it_was_replaced() {
   new.receive(agree.Message(kind: agree.Vote, from: 0, to: 2, term: 5))
   assert_eq(new.out[0].term, 6)
 
-  var old = agree.Raft(me: 0, size: 3, chance: 1, role: agree.Leader, term: 4)
+  var old = agree.Raft(me: 0, size: 3, chance: 1, role: agree.Leader, term: 4, voters: 7)
   old.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 6))
   assert_eq(old.role, agree.Follower)
   assert_eq(old.term, 6)
@@ -491,4 +531,49 @@ fn test_the_leaders_own_disk_is_one_of_them() {
   assert_eq(other.commit, 2)
   r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: true, index: 2))
   assert_eq(r.commit, 2)
+}
+
+// A fourth server: it listens first, then it counts.
+fn test_a_fourth_server() {
+  var r = leading()
+  r.listen(8)
+  assert_eq(r.size, 4)
+  assert_eq(r.majority(), 2)
+  r.signs()
+  assert_eq(r.out.len(), 3)
+  r.out = []
+  r.propose_team(b("four"), 15)
+  assert_eq(r.majority(), 3)
+  assert(not r.steady())
+  r.kept()
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 1, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.commit, 1)
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 3, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.commit, 2)
+  assert(r.steady())
+
+  // One that asks for votes makes room too.
+  var other = agree.started(agree.Raft(me: 1, size: 2, chance: 7))
+  other.voter = true
+  for _ in 0..30 {
+    other.tick()
+  }
+  other.listen(4)
+  assert_eq(other.votes.len(), 3)
+
+  // Nobody to hand over to.
+  other.hand_over()
+  var alone = agree.started(agree.Raft(me: 0, size: 1, chance: 1))
+  alone.tick()
+  alone.hand_over()
+  assert_eq(alone.out.len(), 0)
+}
+
+// A set of servers that never counted goes with its entry.
+fn test_a_change_of_servers_that_is_replaced() {
+  var r = kept(1, [entry(1, "a")])
+  r.receive(agree.Message(kind: agree.Append, from: 0, to: 2, term: 1, index: 1, index_term: 1, entries: [agree.Entry(1, b("four"), 15)]))
+  assert_eq(r.voters, 15)
+  r.receive(agree.Message(kind: agree.Append, from: 1, to: 2, term: 2, index: 1, index_term: 1, entries: [entry(2, "b")]))
+  assert_eq(r.voters, 7)
 }
