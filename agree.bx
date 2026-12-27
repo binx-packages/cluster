@@ -55,6 +55,7 @@ type Raft {
   election: Int = 10 // ticks without a leader before asking for votes
   beat: Int = 2 // ticks between a leader's signs of life
   batch: Int = 256 // entries in one message
+  voter: Bool = true // false: this server's disk is new to the others, so it only listens
 
   // Kept on disk.
   term: Int = 0
@@ -73,7 +74,7 @@ type Raft {
   votes: List[Bool] = []
   next: List[Int] = []
   matched: List[Int] = []
-  busy: List[Bool] = [] // sent, not answered yet
+  busy: List[Int] = [] // entries were sent: ticks to wait for the answer before sending them again
   heard: List[Bool] = []
   rounds: List[Int] = [] // the last round each server answered
   round: Int = 0
@@ -130,6 +131,11 @@ type Raft {
   var fn tick(self) {
     self.quiet += 1
     if self.role == Leader {
+      for to in 0..self.size {
+        if self.busy[to] > 0 {
+          self.busy[to] -= 1
+        }
+      }
       if self.quiet % self.beat == 0 {
         self.signs()
       }
@@ -138,7 +144,7 @@ type Raft {
       }
       return
     }
-    if self.quiet >= self.wait {
+    if self.quiet >= self.wait and self.voter {
       self.ask()
     }
   }
@@ -148,9 +154,22 @@ type Raft {
     self.round += 1
     self.rounds[self.me] = self.round
     for to in 0..self.size {
-      if to != self.me {
+      if to != self.me and self.busy[to] == 0 {
         self.send_entries(to)
+      } else if to != self.me {
+        // It's still reading the last ones: only the sign. Everyone has the
+        // same entry 0, so it says yes, with how far its list counts.
+        self.out.push(Message(kind: Append, from: self.me, to: to, term: self.term, round: self.round))
       }
+    }
+  }
+
+  // Server `who` has a new, empty disk: nothing it ever said yes to counts.
+  var fn renew(self, who: Int) {
+    if self.role == Leader {
+      self.matched[who] = 0
+      self.next[who] = self.last() + 1
+      self.busy[who] = 0
     }
   }
 
@@ -228,7 +247,9 @@ type Raft {
 
   var fn asked(self, m: Message) {
     var yes = false
-    if m.kind == WouldYou {
+    if not self.voter {
+      yes = false
+    } else if m.kind == WouldYou {
       // While a leader gives signs of life, nobody else is needed.
       let alone = self.role != Leader and (self.leader == -1 or self.quiet >= self.election)
       yes = m.term > self.term and alone and self.as_new(m)
@@ -272,7 +293,7 @@ type Raft {
     self.quiet = 0
     self.next = List.filled(self.size, self.last() + 1)
     self.matched = List.filled(self.size, 0)
-    self.busy = List.filled(self.size, false)
+    self.busy = List.filled(self.size, 0)
     self.rounds = List.filled(self.size, 0)
     self.round = 0
     self.heard = List.filled(self.size, false)
@@ -299,14 +320,14 @@ type Raft {
     self.matched[self.me] = self.last()
     self.count()
     for to in 0..self.size {
-      if to != self.me and not self.busy[to] {
+      if to != self.me and self.busy[to] == 0 {
         self.send_entries(to)
       }
     }
   }
 
   var fn send_entries(self, to: Int) {
-    self.busy[to] = true
+    self.busy[to] = self.election
     let before = self.next[to] - 1
     if before < self.base {
       // It misses entries that are only in the snapshot by now.
@@ -315,6 +336,9 @@ type Raft {
     }
     let from = before - self.base
     let until = from + self.batch < self.log.len() ? from + self.batch : self.log.len()
+    if until == from and before <= self.matched[to] {
+      self.busy[to] = 0 // nothing it could miss: the next change goes out at once
+    }
     self.out.push(Message(kind: Append, from: self.me, to: to, term: self.term, index: before, index_term: self.term_at(before), commit: self.commit, round: self.round, entries: self.log.slice(from, until)))
   }
 
@@ -373,20 +397,21 @@ type Raft {
     }
     let who = m.from
     self.heard[who] = true
-    self.busy[who] = false
     if m.round > self.rounds[who] {
       self.rounds[who] = m.round
     }
     if m.ok {
       if m.index > self.matched[who] {
+        self.busy[who] = 0
         self.matched[who] = m.index
         self.next[who] = m.index + 1
         self.count()
       }
     } else if m.index + 1 < self.next[who] {
+      self.busy[who] = 0
       self.next[who] = m.index < self.matched[who] ? self.matched[who] + 1 : m.index + 1
     }
-    if not self.busy[who] and self.next[who] <= self.last() {
+    if self.busy[who] == 0 and self.next[who] <= self.last() {
       self.send_entries(who)
     }
   }

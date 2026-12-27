@@ -350,3 +350,93 @@ fn test_the_first_change_since_the_last_save_counts() {
   assert_eq(r.changed, 2)
   assert_eq(r.log, [entry(1, "a"), entry(2, "x")])
 }
+
+// A leader of three, whose entry 1 everyone has.
+fn leading() -> agree.Raft {
+  var r = agree.started(agree.Raft(me: 0, size: 3, chance: 7))
+  for _ in 0..30 {
+    if r.role != agree.Asking {
+      r.tick()
+    }
+  }
+  r.receive(agree.Message(kind: agree.WouldYouAnswer, from: 1, to: 0, term: 1, ok: true))
+  r.receive(agree.Message(kind: agree.VoteAnswer, from: 1, to: 0, term: 1, ok: true))
+  assert(r.role == agree.Leader)
+  for who in [1, 2] {
+    // It knows nothing yet, says so, and gets the entry.
+    r.receive(agree.Message(kind: agree.AppendAnswer, from: who, to: 0, term: 1, ok: true, index: 1, round: 1))
+  }
+  assert_eq(r.commit, 1)
+  r.out = []
+  r
+}
+
+fn count_entries(out: List[agree.Message]) -> List[Int] {
+  var all: List[Int] = []
+  for m in out {
+    all.push(m.entries.len())
+  }
+  all
+}
+
+fn test_a_change_goes_out_at_once_and_once() {
+  var r = leading()
+  r.signs()
+  assert_eq(count_entries(r.out), [0, 0])
+  r.out = []
+  r.propose(b("latte"))
+  assert_eq(count_entries(r.out), [1, 1])
+  r.out = []
+
+  // Not answered yet: signs of life don't send it again, until it takes
+  // too long.
+  r.propose(b("mocha"))
+  r.signs()
+  assert_eq(count_entries(r.out), [0, 0])
+  r.heard = [true, true, true]
+  for _ in 0..r.election {
+    r.out = []
+    r.tick()
+    r.heard = [true, true, true]
+  }
+  assert_eq(count_entries(r.out), [2, 2])
+  r.out = []
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 1, to: 0, term: 1, ok: true, index: 3))
+  assert_eq(r.commit, 3)
+}
+
+fn b(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+// Its disk is new: it says no to everyone and asks for nothing.
+fn test_a_server_that_only_listens() {
+  var r = agree.started(agree.Raft(me: 0, size: 3, chance: 7))
+  r.voter = false
+  for _ in 0..100 {
+    r.tick()
+  }
+  assert(r.role == agree.Follower)
+  for kind in [agree.WouldYou, agree.Vote] {
+    r.out = []
+    r.receive(agree.Message(kind: kind, from: 1, to: 0, term: 1))
+    assert(not r.out[0].ok)
+  }
+  r.receive(agree.Message(kind: agree.Append, from: 1, to: 0, term: 1, entries: [entry(1, "a")]))
+  assert_eq(r.log, [entry(1, "a")])
+}
+
+fn test_a_new_disk_starts_from_nothing() {
+  var r = leading()
+  assert_eq(r.matched, [1, 1, 1])
+  r.renew(2)
+  assert_eq(r.matched, [1, 1, 0])
+  r.propose(b("latte"))
+  assert_eq(r.commit, 1)
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: false, index: 0))
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.commit, 2)
+  var other = kept(0, [])
+  other.renew(1) // only a leader keeps count
+  assert_eq(other.matched.len(), 0)
+}
