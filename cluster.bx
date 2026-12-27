@@ -147,44 +147,40 @@ type Settings {
     s.check()?
     let me = s.which()
     let listener = s.listener(me)
-    let n = s.servers.len()
-    var mails: List[Channel[Bytes]] = []
-    for _ in 0..n {
-      mails.push(channel())
-    }
-    let folder = s.at == "" ? "cluster/{s.name}-{me + 1}" : s.at
+    let calls: Channel[Call] = channel()
+    let folder = s.at == "" ? "cluster/{s.name}-{me.replace(":", "-")}" : s.at
     let server = engine.start(engine.Setup(
       team: s.name,
-      me: me,
+      own: me,
       servers: s.servers,
-      key: s.secret.to_bytes(),
       folder: folder,
       tick: s.tick_ms,
       patience: s.patience,
       lease: s.lease_ms,
       keep: s.changes,
       max: s.message,
-    ), mails) catch e {
+    ), fn(to) => call(calls, to), s.tell) catch e {
       close(listener)
       return e
     }
-    let l = link.Link(s.name, me, s.secret.to_bytes(), server.store.disk, s.patience, s.message)
+    let l = link.Link(s.name, me, engine.list_sum(s.servers), s.secret.to_bytes(), server.store.disk, s.patience, s.message)
     let inbox: Channel[engine.Event] = channel()
-    let own = spawn engine.run(server, inbox, s.tell)
-    let end = spawn tidy(own, listener, mails)
-    let team = Team(s.name, me, inbox, own, end, s.time_limit, s.pause, s.tell)
+    let own = spawn engine.run(server, inbox)
+    let end = spawn tidy(own, listener, calls)
+    let team = Team(s.name, me, inbox, own, end, s.time_limit, s.pause, s.tell, s.has_company())
     match listener {
       some(x) -> {
-        spawn link.accept(l, x, fn(who, disk) => team.met(who, disk, true), fn(who, data) => team.heard(who, data), fn(who, why) => team.trouble(who, why))
-        for i in 0..n {
-          if i != me {
-            spawn link.send(l, i, s.servers[i], mails[i], fn(who, disk) => team.met(who, disk, false), fn(who, why) => team.trouble(who, why))
-          }
-        }
+        spawn link.accept(l, x, fn(who) => team.met(who), fn(who, data) => team.heard(who, data), fn(who, why) => team.trouble(who, why))
       }
       none -> {}
     }
+    spawn calling(team, l, calls)
     team
+  }
+
+  // One server without a key works alone: on a developer's computer.
+  private fn has_company(self) -> Bool {
+    self.servers.len() > 1 or self.secret != ""
   }
 
   // What wasn't set comes from the variables.
@@ -215,7 +211,7 @@ type Settings {
         return Invalid("\"{self.servers[i]}\" is twice in the list")
       }
     }
-    if self.servers.len() > 1 and self.secret.len() < 32 {
+    if self.has_company() and self.secret.len() < 32 {
       let what = self.secret == "" ? "needs a key" : "has a key of {self.secret.len()} characters, too short to be safe"
       return Invalid("the team \"{self.name}\" {what}: put the output of `openssl rand -hex 32` in the variable CLUSTER_KEY, the same on every server")
     }
@@ -229,25 +225,21 @@ type Settings {
     }
   }
 
-  // This server's place in the list.
-  private fn which(self) -> Int! {
+  // This server's address in the list.
+  private fn which(self) -> String! {
     if self.own != "" {
-      match self.servers.find(self.own) {
-        some(i) -> {
-          return i
-        }
-        none -> {
-          return Invalid("this server is \"{self.own}\", which isn't in the list: {self.servers.join(", ")}")
-        }
+      if not self.servers.contains(self.own) {
+        return Invalid("this server is \"{self.own}\", which isn't in the list: {self.servers.join(", ")}")
       }
+      return self.own
     }
     if self.servers.len() == 1 {
-      return 0
+      return self.servers[0]
     }
-    var mine: List[Int] = []
-    for i in 0..self.servers.len() {
-      if here(link.split(self.servers[i]).host) {
-        mine.push(i)
+    var mine: List[String] = []
+    for a in self.servers {
+      if here(link.split(a).host) {
+        mine.push(a)
       }
     }
     if mine.len() != 1 {
@@ -257,12 +249,11 @@ type Settings {
     mine[0]
   }
 
-  // A team of one has nobody to listen to.
-  private fn listener(self, me: Int) -> net.Listener?! {
-    if self.servers.len() == 1 {
+  private fn listener(self, me: String) -> net.Listener?! {
+    if not self.has_company() {
       return none
     }
-    let at = link.split(self.listen_at == "" ? self.servers[me] : self.listen_at)
+    let at = link.split(self.listen_at == "" ? me : self.listen_at)
     if self.listen_at != "" or here(at.host) and at.host != os.hostname() {
       return net.listen_on(at.host, at.port)?
     }
@@ -293,13 +284,35 @@ private fn here(host: String) -> Bool {
   true
 }
 
-// Once this server has left, or its engine died, nothing of it stays.
-private fn tidy(own: Process, listener: net.Listener?, mails: List[Channel[Bytes]]) {
-  let _ = own.wait()
-  close(listener)
+// Another server to send to, and what to send.
+private type Call {
+  to: String
+  mail: Channel[Bytes]
+}
+
+private fn call(calls: Channel[Call], to: String) -> Channel[Bytes] {
+  let mail: Channel[Bytes] = channel()
+  calls.send(Call(to, mail))
+  mail
+}
+
+// One process for each server to send to, until this one leaves.
+private fn calling(team: Team, l: link.Link, calls: Channel[Call]) {
+  var mails: List[Channel[Bytes]] = []
+  for c in calls {
+    mails.push(c.mail)
+    spawn link.send(l, c.to, c.mail, fn(who) => team.met(who), fn(who, why) => team.trouble(who, why))
+  }
   for m in mails {
     m.close()
   }
+}
+
+// Once this server has left, or its engine died, nothing of it stays.
+private fn tidy(own: Process, listener: net.Listener?, calls: Channel[Call]) {
+  let _ = own.wait()
+  close(listener)
+  calls.close()
 }
 
 // A team, before this server joins it: for the settings above.
@@ -316,13 +329,14 @@ fn join(name: String, servers: List[String]) -> Team! {
 
 type Team {
   name: String
-  me: Int
+  me: String // this server's address
   inbox: Channel[engine.Event]
   own: Process
   end: Process // over once nothing of this server is left
   limit: Int
   pause: Int
   tell: fn(String)
+  has_company: Bool = true
 
   // The same team, with another time limit for its calls:
   // `team.within(500).lock(...)`.
@@ -366,6 +380,53 @@ type Team {
     let done: Channel[Bool] = channel(1)
     self.inbox.send(engine.Stop(done))
     let _ = self.end.wait()
+  }
+
+  // Lets one more server in, while everything goes on. Start its program
+  // before or after, with the team's key and a list that has its own address
+  // and at least one of the others'. It counts once it has everything.
+  fn add(self, address: String) -> ! {
+    let _ = link.split(address)
+    if not self.has_company {
+      return Invalid("the team \"{self.name}\" has no key, so this server works alone: put one in the variable CLUSTER_KEY, and start it again")
+    }
+    let a = self.ask(state.Added(address))
+    if not a.ok {
+      return Conflict("{address} can't join the team \"{self.name}\" now: it's still on its way out, or there are {state.MOST} servers already")
+    }
+  }
+
+  // Takes a server out for good, also one that is gone, or this one. Comes
+  // back once the others can do without it: then its computer can stop. The
+  // locks and jobs it had move to others a lease later at most.
+  fn remove(self, address: String) -> ! {
+    let a = self.ask(state.Leaving(address))
+    if not a.ok {
+      return Conflict("{address} is the last server of the team \"{self.name}\"")
+    }
+    let end = time.now_ms() + self.limit
+    while self.counts(address) {
+      if time.now_ms() >= end {
+        return Unavailable("{address} still counts in the team \"{self.name}\": it's on its way out, look at `team.status()`")
+      }
+      time.sleep(20)
+    }
+  }
+
+  private fn counts(self, address: String) -> Bool {
+    for s in self.status().servers {
+      if s.address == address {
+        return s.counts
+      }
+    }
+    false
+  }
+
+  fn ask(self, change: state.Change) -> state.Answer! {
+    let answer: Channel[state.Answer!] = channel(1)
+    let until = time.now_ms() + self.limit
+    self.inbox.send(engine.Change(change, until, answer))
+    self.wait_for(answer, until)
   }
 
   // ---------------------------------------------------------------- maps
@@ -425,20 +486,20 @@ type Team {
     }
   }
 
-  fn met(self, who: Int, disk: Bytes, called: Bool) -> Bool {
+  fn met(self, who: link.Other) -> Bool {
     let answer: Channel[Bool!] = channel(1)
-    self.inbox.send(engine.Met(who, disk, called, answer))
+    self.inbox.send(engine.Met(who, answer))
     self.wait_for(answer, time.now_ms()) catch _ {
       false
     }
   }
 
-  fn heard(self, who: Int, data: Bytes) -> Bool {
+  fn heard(self, who: String, data: Bytes) -> Bool {
     self.inbox.send(engine.Heard(who, data))
     not self.own.ended()
   }
 
-  fn trouble(self, who: Int, why: String) {
+  fn trouble(self, who: String, why: String) {
     self.inbox.send(engine.Trouble(who, why))
   }
 }
@@ -572,7 +633,7 @@ type SharedMap[K, V] {
   }
 
   fn remove(self, key: K) -> ! {
-    let _ = self.ask(state.Removed(self.name, json.encode(key), 0))
+    let _ = self.team.ask(state.Removed(self.name, json.encode(key), 0))
   }
 
   // Changes a value that others may be changing too: `work` gets what's
@@ -638,14 +699,7 @@ type SharedMap[K, V] {
   }
 
   private fn put(self, key: K, value: V, was: Int, ms: Int) -> state.Answer! {
-    self.ask(state.Put(self.name, json.encode(key), json.encode(value).to_bytes(), was, ms))
-  }
-
-  private fn ask(self, change: state.Change) -> state.Answer! {
-    let answer: Channel[state.Answer!] = channel(1)
-    let until = time.now_ms() + self.team.limit
-    self.team.inbox.send(engine.Change(change, until, answer))
-    self.team.wait_for(answer, until)
+    self.team.ask(state.Put(self.name, json.encode(key), json.encode(value).to_bytes(), was, ms))
   }
 }
 

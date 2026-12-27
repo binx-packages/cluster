@@ -1,8 +1,11 @@
 import cluster
+import engine
 import env
 import fs
+import link
 import os
 import process
+import state
 import time
 
 type Cart {
@@ -126,6 +129,76 @@ fn test_three_servers() -> ! {
   assert_eq(gone ?? -1, -1)
   teams[0].leave()
   teams[2].leave()
+}
+
+fn test_a_server_comes_and_one_goes() -> ! {
+  let teams = three("moves", 27440)
+  let stock: cluster.SharedMap[String, Int] = teams[0].map("stock")
+  stock.set("latte", 5)
+  let new = "127.0.0.1:27443"
+  teams[0].add(new)
+  let team = cluster.team("moves", ["127.0.0.1:27440", new]).me(new).key(KEY).folder("{fs.temp_dir()}/moves-new").timeout(8_000).lease(2_000).beat(50).silence(800).join()
+  assert(team.ready(8_000), "not ready")
+  let same: cluster.SharedMap[String, Int] = team.map("stock")
+  assert_eq(same.get("latte") ?? 0, 5)
+  assert_eq(team.status().servers.len(), 4)
+
+  // This one goes, and hears that it's out.
+  teams[1].remove(teams[1].me)
+  for s in teams[1].status().servers {
+    assert(s.counts == (s.address != teams[1].me))
+  }
+  team.remove("127.0.0.1:27442")
+  teams[2].leave()
+  same.set("latte", 6)
+  assert_eq(stock.get("latte") ?? 0, 6)
+  teams[1].leave()
+  teams[0].leave()
+  team.leave()
+}
+
+fn failed(work: fn() -> !) -> String {
+  work() catch e {
+    return e.message
+  }
+  "fine"
+}
+
+fn test_servers_that_cant_come_or_go() -> ! {
+  let team = alone("one")
+  assert_eq(failed(fn() => team.add("10.0.0.2:7400")), "the team \"one\" has no key, so this server works alone: put one in the variable CLUSTER_KEY, and start it again")
+  assert(failed(fn() => team.add("here")).contains("isn't a server's address"))
+  assert(failed(fn() => team.remove(team.me)).ends_with("is the last server of the team \"one\""))
+  team.leave()
+
+  // It grows from one, by a server that isn't there yet.
+  let first = cluster.team("grows", ["127.0.0.1:27446"]).key(KEY).folder("{fs.temp_dir()}/grows").lease(2_000).join()
+  assert(first.ready(3_000))
+  first.add("127.0.0.1:27447")
+  assert_eq(first.status().servers.len(), 2)
+  first.remove("127.0.0.1:27447")
+  assert(failed(fn() => first.add("127.0.0.1:27447")).starts_with("127.0.0.1:27447 can't join the team \"grows\" now: it's still on its way out"))
+  first.leave()
+}
+
+// An engine that says yes, and never gets there.
+fn yes(inbox: Channel[engine.Event]) {
+  for e in inbox {
+    match e {
+      Change(_, _, answer) -> answer.send(state.Answer(true))
+      Ask(answer) -> answer.send(engine.Status([engine.Server("10.0.0.2:7400", true, false)], true))
+      _ -> {}
+    }
+  }
+}
+
+fn test_a_server_that_doesnt_get_out() -> ! {
+  let inbox: Channel[engine.Event] = channel()
+  let own = spawn yes(inbox)
+  let team = cluster.Team("shop", "10.0.0.1:7400", inbox, own, own, 100, 10, cluster.report)
+  assert_eq(failed(fn() => team.remove("10.0.0.2:7400")), "10.0.0.2:7400 still counts in the team \"shop\": it's on its way out, look at `team.status()`")
+  inbox.close()
+  let _ = own.wait()
 }
 
 // A job that says which server does it, and fails now and then.
@@ -252,17 +325,17 @@ fn test_settings_from_outside() -> ! {
   env.set("CLUSTER_KEY", KEY)
   env.set("CLUSTER_FOLDER", "{fs.temp_dir()}/outside")
   let team = cluster.join("shop", ["127.0.0.1:27433", "192.0.2.2:7400"])
-  assert_eq(team.me, 0)
+  assert_eq(team.me, "127.0.0.1:27433")
   team.leave()
   env.set("CLUSTER_ME", "{os.hostname()}:27434")
   env.set("CLUSTER_FOLDER", "{fs.temp_dir()}/outside-2")
   let other = cluster.join("cafe", ["192.0.2.2:7400", "{os.hostname()}:27434"])
-  assert_eq(other.me, 1)
+  assert_eq(other.me, "{os.hostname()}:27434")
   other.leave()
   env.set("CLUSTER_ME", "")
   env.set("CLUSTER_FOLDER", "{fs.temp_dir()}/outside-3")
   let named = cluster.join("bar", ["192.0.2.2:7400", "{os.hostname()}:27434"])
-  assert_eq(named.me, 1)
+  assert_eq(named.me, "{os.hostname()}:27434")
   named.leave()
 }
 
@@ -363,7 +436,7 @@ fn faster(counts: cluster.SharedMap[String, Int], n: Int?) -> Int! {
 // An engine that stands still.
 fn test_no_answer_at_all() -> ! {
   let own = spawn time.sleep(60_000)
-  let team = cluster.Team("shop", 0, channel(), own, own, 10, 10, cluster.report)
+  let team = cluster.Team("shop", "10.0.0.1:7400", channel(), own, own, 10, 10, cluster.report)
   assert(not team.status().ready)
   let never: Channel[Int!] = channel()
   let _ = team.wait_for(never, time.now_ms() - 60_001) catch e {
@@ -372,5 +445,5 @@ fn test_no_answer_at_all() -> ! {
   }
   own.stop()
   let _ = own.wait()
-  assert(not team.met(1, "disk".to_bytes(), true))
+  assert(not team.met(link.Other("10.0.0.2:7400", "disk".to_bytes(), "list".to_bytes(), true)))
 }

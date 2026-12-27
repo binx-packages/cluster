@@ -146,7 +146,7 @@ private fn call(l: Link, conn: net.Conn, to: String) -> Agreed! {
   w.bytes(crypto.mlkem768_public_key(seed))
   let hello = w.done()
   let said = hello + signed(l.key, "caller", hello)
-  let _ = conn.write_bytes_within(framed(said), l.patience)
+  write(l, conn, framed(said))
 
   let got = read_frame(Line(conn, "".to_bytes()), HELLO_MAX, l.patience, time.now_ms() + l.patience)
   var r = wire.reader(checked(l.key, "called", said, got.data))
@@ -189,8 +189,15 @@ private fn answer(l: Link, conn: net.Conn) -> Agreed! {
   w.bytes(crypto.random_bytes(32))
   let hello = w.done()
   let said = hello + signed(l.key, "called", got.data + hello)
-  let _ = conn.write_bytes_within(framed(said), l.patience)
+  write(l, conn, framed(said))
   Agreed(got.line, Other(from, disk, list, true), session_key(l.key, sent.secret, got.data + said))
+}
+
+// `false` from the connection means that the other side closed it.
+private fn write(l: Link, conn: net.Conn, data: Bytes) -> ! {
+  if not conn.write_bytes_within(data, l.patience) {
+    return Unavailable("the connection was closed")
+  }
 }
 
 // ================================================================ calling
@@ -245,7 +252,7 @@ private fn talk(l: Link, conn: net.Conn, to: String, mail: Channel[Bytes], met: 
   while true {
     n += 1
     let sealed = crypto.aes256_gcm_seal(a.key, nonce(n), data, "".to_bytes())
-    let _ = conn.write_bytes_within(framed(sealed), l.patience)
+    write(l, conn, framed(sealed))
     data = match mail.receive_within(l.patience / 3) {
       Message(m) -> m
       TimedOut -> "".to_bytes()
