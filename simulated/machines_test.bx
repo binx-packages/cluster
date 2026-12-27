@@ -1,7 +1,8 @@
 /*
   Three simulated machines, each running the whole program: a counter they
   all raise, a lock they all want, and a job one of them does. The seed
-  crashes them, cuts the network between them and sets their clocks wrong:
+  crashes them, cuts the network between them and sets their clocks wrong.
+  In the middle of it a fourth one joins, and the second one is taken out:
 
     binx test --seeds 50 simulated/machines_test.bx
 
@@ -16,7 +17,7 @@ import sim
 import time
 
 let KEY = "0123456789abcdef0123456789abcdef"
-let NAMES = ["shop-1", "shop-2", "shop-3"]
+let NAMES = ["shop-1", "shop-2", "shop-3", "shop-4"]
 
 enum Told {
   Tried(node: Int)
@@ -25,20 +26,55 @@ enum Told {
   Doing(since: Int, node: Int) // one run of the job, again and again
 }
 
-fn servers() -> List[String] {
+fn address(i: Int) -> String {
+  "{NAMES[i]}:7400"
+}
+
+// The fourth one's list is longer: the others were started without it.
+fn servers(i: Int) -> List[String] {
   var all: List[String] = []
-  for n in NAMES {
-    all.push("{n}:7400")
+  for k in 0..(i == 3 ? 4 : 3) {
+    all.push(address(k))
   }
   all
 }
 
+// Until it worked, whatever happens meanwhile.
+fn move(team: cluster.Team) {
+  let done = moved(team) catch _ {
+    false
+  }
+  if not done {
+    time.sleep(500)
+    move(team)
+  }
+}
+
+fn moved(team: cluster.Team) -> Bool! {
+  var there = false
+  for s in team.status().servers {
+    there = there or s.address == address(3)
+  }
+  if not there {
+    team.add(address(3))
+  }
+  team.remove(address(1))
+  true
+}
+
+fn move_later(team: cluster.Team, start: Int) {
+  while time.now_ms() < start + 60_000 {
+    time.sleep(1_000)
+  }
+  move(team)
+}
+
 fn joined(i: Int, base: String) -> cluster.Team! {
-  cluster.team("shop", servers()).me(servers()[i]).key(KEY).folder("{base}/{i}").timeout(6_000).snapshot_after(40).join()
+  cluster.team("shop", servers(i)).me(address(i)).key(KEY).folder("{base}/{i}").timeout(6_000).snapshot_after(40).join()
 }
 
 // One machine's program.
-fn shop(i: Int, base: String, told: Channel[Told], repaired: Channel[Bool], answers: Channel[Int!]) {
+fn shop(i: Int, base: String, start: Int, told: Channel[Told], repaired: Channel[Bool], answers: Channel[Int!]) {
   let over = match repaired.receive_within(0) {
     Closed -> true
     _ -> false
@@ -47,16 +83,19 @@ fn shop(i: Int, base: String, told: Channel[Told], repaired: Channel[Bool], answ
     answers.send(count(i, base))
     return
   }
-  work(i, base, told) catch e {
+  work(i, base, start, told) catch e {
     print("{NAMES[i]}: {e.message}")
   }
 }
 
-fn work(i: Int, base: String, told: Channel[Told]) -> ! {
+fn work(i: Int, base: String, start: Int, told: Channel[Told]) -> ! {
   let team = joined(i, base)
   let counts: cluster.SharedMap[String, Int] = team.map("counts")
   team.lead("invoices", fn() => invoices(i, team, told))
   spawn locks(i, team, told)
+  if i == 0 {
+    spawn move_later(team, start)
+  }
   while true {
     told.send(Tried(i))
     let ok = raise(counts) catch _ {
@@ -109,8 +148,8 @@ fn chance(n: Int) -> Int {
 fn trouble(nodes: List[sim.Node]) {
   while true {
     time.sleep(1_000 + chance(7_000))
-    let a = nodes[chance(3)]
-    let b = nodes[chance(3)]
+    let a = nodes[chance(4)]
+    let b = nodes[chance(4)]
     let kind = chance(6)
     if kind == 0 {
       a.crash()
@@ -136,12 +175,13 @@ fn trouble(nodes: List[sim.Node]) {
 
 fn test_whatever_happens_to_the_machines() -> ! {
   let base = "{fs.temp_dir()}/shop"
+  let start = time.now_ms()
   let told: Channel[Told] = channel()
   let repaired: Channel[Bool] = channel()
   let answers: Channel[Int!] = channel()
   var nodes: List[sim.Node] = []
-  for i in 0..3 {
-    nodes.push(sim.node(NAMES[i], fn() { shop(i, base, told, repaired, answers) }))
+  for i in 0..4 {
+    nodes.push(sim.node(NAMES[i], fn() { shop(i, base, start, told, repaired, answers) }))
   }
 
   let bad = spawn trouble(nodes)
@@ -191,12 +231,12 @@ fn test_whatever_happens_to_the_machines() -> ! {
   bad.stop()
   let _ = bad.wait()
   sim.heal_all()
-  for i in 0..3 {
-    nodes[i].crash()
+  for n in nodes {
+    n.crash()
   }
   repaired.close()
-  for i in 0..3 {
-    nodes[i].restart()
+  for n in nodes {
+    n.restart()
   }
   var all: List[Int] = []
   for _ in 0..3 {
@@ -211,6 +251,13 @@ fn test_whatever_happens_to_the_machines() -> ! {
 
 fn count(i: Int, base: String) -> Int! {
   let team = joined(i, base)
+  if i == 1 {
+    time.sleep(60_000)
+    return -1 // taken out: it has nothing to say
+  }
+  if i == 0 {
+    move(team.within(40_000))
+  }
   let counts: cluster.SharedMap[String, Int] = team.within(40_000).map("counts")
   let n = counts.get("sold") ?? 0
   // The others need this one until they have their answer too.
