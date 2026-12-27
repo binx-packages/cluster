@@ -1,0 +1,227 @@
+import math
+import state
+
+fn b(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+type Try {
+  s: state.State = state.State()
+  at: Int = 0
+
+  var fn say(self, session: Int, number: Int, low: Int, change: state.Change) {
+    self.at += 1
+    self.s.events = []
+    self.s.apply(self.at, state.write(state.Command(session, number, low, change)))
+  }
+
+  fn value(self, map: String, key: String) -> String {
+    match self.s.item(map, key) {
+      some(i) -> i.value.to_string() ?? "?"
+      none -> "(none)"
+    }
+  }
+}
+
+// Session 7 on server 0, and 8 on server 1.
+fn two() -> Try {
+  var t = Try()
+  t.say(7, 0, 0, state.Opened(0))
+  t.say(8, 0, 0, state.Opened(1))
+  t
+}
+
+fn test_put_and_remove() {
+  var t = two()
+  t.say(7, 1, 1, state.Put("carts", "ana", b("latte"), 0, 0))
+  assert_eq(t.value("carts", "ana"), "latte")
+  assert_eq(t.s.answer, state.Answer(true, 3))
+  assert_eq(t.s.events, [state.Event("carts", "ana", state.Item(b("latte"), 3))])
+  assert_eq(t.value("carts", "léa"), "(none)")
+  assert_eq(t.value("orders", "ana"), "(none)")
+
+  t.say(8, 1, 1, state.Removed("carts", "ana", 0))
+  assert_eq(t.value("carts", "ana"), "(none)")
+  assert_eq(t.s.events, [state.Event("carts", "ana")])
+  assert(not t.s.maps.has("carts"))
+  t.say(8, 2, 2, state.Removed("carts", "ana", 0)) // already gone: fine
+  assert(t.s.answer.ok)
+  assert_eq(t.s.events.len(), 0)
+
+  t.say(8, 3, 3, state.Put("carts", "léa", b("mocha"), 0, 5_000))
+  t.say(8, 4, 4, state.Put("carts", "zoé", b("scone"), 0, 0))
+  t.say(8, 5, 5, state.Removed("carts", "zoé", 0))
+  assert_eq(t.value("carts", "léa"), "mocha")
+}
+
+// Only if it's still what was read.
+fn test_only_if_nobody_changed_it() {
+  var t = two()
+  t.say(7, 1, 1, state.Put("stock", "latte", b("5"), 1, 0))
+  assert(t.s.answer.ok)
+  let first = t.s.answer.revision
+  t.say(8, 1, 1, state.Put("stock", "latte", b("9"), 1, 0))
+  assert_eq(t.s.answer, state.Answer(false, first))
+  t.say(8, 2, 2, state.Put("stock", "latte", b("4"), first + 2, 0))
+  assert(t.s.answer.ok)
+  t.say(7, 2, 2, state.Put("stock", "latte", b("4"), first + 2, 0))
+  assert_eq(t.s.answer, state.Answer(false, t.at - 1))
+  t.say(7, 3, 3, state.Removed("stock", "latte", first + 2))
+  assert(not t.s.answer.ok)
+  t.say(7, 4, 4, state.Removed("stock", "mocha", 9))
+  assert_eq(t.s.answer, state.Answer(false, 0))
+  assert_eq(t.value("stock", "latte"), "4")
+}
+
+fn test_a_repeated_change_is_done_once() {
+  var t = two()
+  t.say(7, 1, 1, state.Put("m", "a", b("1"), 0, 0))
+  let first = t.s.answer
+  t.say(8, 1, 1, state.Put("m", "a", b("2"), 0, 0))
+  t.say(7, 1, 1, state.Put("m", "a", b("1"), 0, 0))
+  assert_eq(t.s.answer, first)
+  assert_eq(t.value("m", "a"), "2")
+
+  // Once its answer arrived, the number is forgotten, and a very late copy
+  // still does nothing.
+  t.say(7, 2, 2, state.Put("m", "b", b("x"), 0, 0))
+  t.say(7, 1, 1, state.Put("m", "a", b("1"), 0, 0))
+  assert_eq(t.value("m", "a"), "2")
+  match t.s.sessions[7] {
+    some(s) -> assert_eq(s.done.keys(), [2])
+    none -> assert(false)
+  }
+}
+
+fn test_a_lock_goes_to_the_next_in_line() {
+  var t = two()
+  t.say(7, 1, 1, state.Queued("order-17"))
+  let first = t.s.holds("order-17", 7, 1)
+  assert_eq(first, t.at)
+  t.say(8, 1, 1, state.Queued("order-17"))
+  t.say(7, 2, 1, state.Queued("order-17"))
+  assert_eq(t.s.holds("order-17", 8, 1), 0)
+  assert_eq(t.s.holds("order-17", 7, 2), 0)
+  t.say(7, 3, 1, state.Left("order-17", 1))
+  assert_eq(t.s.holds("order-17", 7, 1), -1)
+  assert_eq(t.s.holds("order-17", 8, 1), t.at)
+  assert(t.at > first)
+
+  // Its server is gone: the next one has it.
+  t.say(8, 0, 0, state.Ended)
+  assert_eq(t.s.holds("order-17", 7, 2), t.at)
+  t.say(8, 2, 2, state.Queued("order-17"))
+  assert_eq(t.s.answer, state.Answer(false, -1))
+  t.say(7, 4, 4, state.Left("order-17", 2))
+  assert(not t.s.locks.has("order-17"))
+}
+
+// Someone who stopped waiting never gets the lock, even if the request
+// arrives after the goodbye.
+fn test_a_request_after_its_goodbye() {
+  var t = two()
+  t.say(7, 2, 1, state.Left("order-17", 1))
+  t.say(7, 1, 1, state.Queued("order-17"))
+  assert_eq(t.s.holds("order-17", 7, 1), -1)
+}
+
+fn test_a_server_that_starts_again() {
+  var t = two()
+  t.say(7, 1, 1, state.Queued("nightly"))
+  t.say(9, 0, 0, state.Opened(0))
+  assert(not t.s.sessions.has(7))
+  assert(not t.s.locks.has("nightly"))
+  t.say(9, 0, 0, state.Opened(0))
+  assert_eq(t.s.sessions.len(), 2)
+  assert_eq(t.s.server_of(9), 0)
+  assert_eq(t.s.server_of(7), -1)
+}
+
+fn test_the_folders() {
+  var t = Try()
+  t.say(0, 0, 0, state.Replaced(1, b("too early")))
+  t.say(0, 0, 0, state.Formed([b("a"), b("b"), b("c")]))
+  t.say(0, 0, 0, state.Formed([b("x"), b("y"), b("z")]))
+  assert_eq(t.s.disks, [b("a"), b("b"), b("c")])
+  t.say(0, 0, 0, state.Replaced(1, b("new")))
+  assert_eq(t.s.disks, [b("a"), b("new"), b("c")])
+}
+
+fn random_change() -> state.Change {
+  let map = "m{math.random_int(1, 3)}"
+  let key = "k{math.random_int(1, 4)}"
+  let was = math.random_int(0, 2) == 0 ? math.random_int(1, 60) : 0
+  match math.random_int(1, 12) {
+    1 -> state.Opened(math.random_int(0, 2))
+    2 -> state.Ended
+    3 -> state.Removed(map, key, was)
+    4 -> state.Queued("l{math.random_int(1, 2)}")
+    5 -> state.Queued("l1")
+    6 -> state.Left("l{math.random_int(1, 2)}", math.random_int(0, 40))
+    7 -> state.Formed([b("a"), b("b"), b("c")])
+    8 -> state.Replaced(math.random_int(0, 2), b("d{math.random_int(1, 9)}"))
+    _ -> state.Put(map, key, b("v{math.random_int(1, 1000)}"), was, math.random_int(0, 1) * 1_000)
+  }
+}
+
+fn equal(a: state.State, c: state.State) {
+  assert_eq(c.applied, a.applied)
+  assert_eq(c.maps, a.maps)
+  assert_eq(c.locks, a.locks)
+  assert_eq(c.sessions, a.sessions)
+  assert_eq(c.disks, a.disks)
+}
+
+// At any moment, a server that starts from a snapshot goes on as the others.
+fn test_a_snapshot_is_the_same_state() {
+  for _ in 0..30 {
+    var s = state.State()
+    var other = state.State()
+    for i in 1..200 {
+      let n = math.random_int(1, 40)
+      let data = state.write(state.Command(math.random_int(1, 5), n, math.random_int(0, n), random_change()))
+      s.apply(i, data)
+      other.apply(i, data)
+      assert_eq(other.answer, s.answer)
+      if math.random_int(1, 10) == 1 {
+        other = state.restored(s.snapshot())
+      }
+      equal(s, other)
+
+      // Whoever is first in a line has the lock, and only that one.
+      for name in s.locks.keys() {
+        let line = s.locks[name] ?? []
+        assert(line.len() > 0 and line[0].token > 0)
+        for p in line.slice(1, line.len()) {
+          assert_eq(p.token, 0)
+        }
+      }
+    }
+  }
+}
+
+fn is_command(data: Bytes) -> Bool {
+  match state.read(data) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+fn test_commands_as_bytes() {
+  for _ in 0..500 {
+    let c = state.Command(math.random_int(0, 1_000_000), 3, 2, random_change())
+    let data = state.write(c)
+    match state.read(data) {
+      some(back) -> assert_eq(back, c)
+      none -> assert(false)
+    }
+    for n in 0..data.len() {
+      assert(not is_command(data.slice(0, n)))
+    }
+    assert(not is_command(data + b("x")))
+  }
+  assert(not is_command(Bytes.from_list([1, 1, 1, 9]) ?? b("")))
+  var s = state.State()
+  s.apply(1, b(""))
+  assert_eq(s.applied, 1)
+}

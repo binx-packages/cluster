@@ -1,0 +1,535 @@
+/*
+  state.bx: what the list of changes adds up to: the shared maps, the locks,
+  and which servers are there.
+
+  Every server applies the same changes in the same order, so all end up
+  with the same State. Nothing here may depend on anything else: no clock,
+  no random number, no order of a Map's keys.
+
+  A server that starts opens a session, and each of its changes has the
+  session's name and a number. When an answer gets lost, the change is sent
+  again: a number that was done already isn't done twice, it gets the same
+  answer. When a session ends, its locks go to the next in line.
+*/
+
+import wire
+
+enum Change {
+  // A server started, on this folder. Its earlier session is over.
+  Opened(server: Int)
+  // The leader hasn't heard from it for a whole lease.
+  Ended
+  // `was`: 0 whatever is there, 1 only if nothing is, else the revision
+  // it must still have, plus 2. `ttl`: ms until it goes by itself, 0 never.
+  Put(map: String, key: String, value: Bytes, was: Int, ttl: Int)
+  Removed(map: String, key: String, was: Int)
+  // In line for a lock, and out of it again (or no longer holding it).
+  Queued(lock: String)
+  Left(lock: String, number: Int)
+  // The servers' folders, once all have met; and one that came back empty.
+  Formed(disks: List[Bytes])
+  Replaced(server: Int, disk: Bytes)
+}
+
+type Command {
+  session: Int
+  number: Int
+  low: Int // every number before this one has its answer
+  change: Change
+}
+
+type Answer {
+  ok: Bool
+  revision: Int = 0 // the entry that did it; when refused, the one that's there
+}
+
+type Item {
+  value: Bytes
+  revision: Int
+  ttl: Int = 0
+}
+
+// One in line for a lock. The first one holds it.
+type Place {
+  session: Int
+  number: Int
+  token: Int = 0 // the entry that gave it the lock: always bigger than the one before it had
+}
+
+type Session {
+  server: Int
+  low: Int = 0
+  done: Map[Int, Answer] = {}
+}
+
+// Something that changed in a map, for whoever watches it.
+type Event {
+  map: String
+  key: String
+  item: Item? = none // none: it was removed
+}
+
+type State {
+  applied: Int = 0
+  maps: Map[String, Map[String, Item]] = {}
+  locks: Map[String, List[Place]] = {}
+  sessions: Map[Int, Session] = {}
+  disks: List[Bytes] = []
+
+  // What the last change did, for the server it happens on. Not part of
+  // what servers share.
+  answer: Answer = Answer(true)
+  events: List[Event] = []
+
+  // Entry number `index`.
+  var fn apply(self, index: Int, data: Bytes) {
+    self.applied = index
+    self.answer = Answer(true, index)
+    match read(data) {
+      some(c) -> self.command(c)
+      none -> {} // a new leader's empty entry
+    }
+  }
+
+  var fn command(self, c: Command) {
+    match c.change {
+      Opened(server) -> {
+        self.open(c.session, server)
+        return
+      }
+      Ended -> {
+        self.end(c.session)
+        return
+      }
+      Formed(disks) -> {
+        // Two leaders in a row may both have said it.
+        if self.disks.len() == 0 {
+          self.disks = disks
+        }
+        return
+      }
+      Replaced(server, disk) -> {
+        if server < self.disks.len() {
+          self.disks[server] = disk
+        }
+        return
+      }
+      _ -> {}
+    }
+    let s = self.sessions[c.session]
+    match s {
+      some(known) -> self.once(c, known)
+      none -> {
+        self.answer = Answer(false, -1) // its session is over
+      }
+    }
+  }
+
+  var fn once(self, c: Command, known: Session) {
+    match known.done[c.number] {
+      some(a) -> {
+        self.answer = a
+        return
+      }
+      none -> {}
+    }
+    if c.number < known.low {
+      return // answered long ago: nobody waits for this one
+    }
+    match c.change {
+      Put(map, key, value, was, ttl) -> self.put(map, key, was, Item(value, self.applied, ttl))
+      Removed(map, key, was) -> self.remove(map, key, was)
+      Queued(lock) -> self.queue(lock, Place(c.session, c.number))
+      Left(lock, number) -> self.leave(lock, c.session, number)
+      _ -> {}
+    }
+    var s = known
+    self.sessions.remove(c.session) // so that `s` is changed in place
+    for n in s.low..c.low {
+      s.done.remove(n)
+    }
+    s.low = c.low > s.low ? c.low : s.low
+    s.done[c.number] = self.answer
+    match c.change {
+      // The request it takes back may still be on its way: then it's done.
+      Left(_, number) -> {
+        s.done[number] = Answer(false)
+      }
+      _ -> {}
+    }
+    self.sessions[c.session] = s
+  }
+
+  // ================================================================ maps
+
+  fn item(self, map: String, key: String) -> Item? {
+    match self.maps[map] {
+      some(m) -> m[key]
+      none -> none
+    }
+  }
+
+  fn allowed(self, map: String, key: String, was: Int) -> Bool {
+    let there = match self.item(map, key) {
+      some(i) -> i.revision
+      none -> -1
+    }
+    was == 0 or there + 2 == was
+  }
+
+  var fn put(self, map: String, key: String, was: Int, item: Item) {
+    if not self.allowed(map, key, was) {
+      self.refuse(map, key)
+      return
+    }
+    var m = self.maps[map] ?? {}
+    self.maps.remove(map)
+    m[key] = item
+    self.maps[map] = m
+    self.events.push(Event(map, key, item))
+  }
+
+  var fn remove(self, map: String, key: String, was: Int) {
+    if not self.allowed(map, key, was) {
+      self.refuse(map, key)
+      return
+    }
+    var m = self.maps[map] ?? {}
+    self.maps.remove(map)
+    if m.has(key) {
+      m.remove(key)
+      self.events.push(Event(map, key))
+    }
+    if m.len() > 0 {
+      self.maps[map] = m
+    }
+  }
+
+  var fn refuse(self, map: String, key: String) {
+    let there = match self.item(map, key) {
+      some(i) -> i.revision
+      none -> 0
+    }
+    self.answer = Answer(false, there)
+  }
+
+  // ================================================================ locks
+
+  var fn queue(self, lock: String, place: Place) {
+    var line = self.locks[lock] ?? []
+    line.push(place)
+    self.serve(lock, line)
+  }
+
+  var fn leave(self, lock: String, session: Int, number: Int) {
+    var line: List[Place] = []
+    for p in self.locks[lock] ?? [] {
+      if p.session != session or p.number != number {
+        line.push(p)
+      }
+    }
+    self.serve(lock, line)
+  }
+
+  // Whoever is first now has the lock.
+  var fn serve(self, lock: String, line: List[Place]) {
+    if line.len() == 0 {
+      self.locks.remove(lock)
+      return
+    }
+    var l = line
+    if l[0].token == 0 {
+      l[0].token = self.applied
+    }
+    self.locks[lock] = l
+  }
+
+  // The token, if that place in line has the lock; 0 if it has to wait; -1
+  // if it isn't in line (any more).
+  fn holds(self, lock: String, session: Int, number: Int) -> Int {
+    for p in self.locks[lock] ?? [] {
+      if p.session == session and p.number == number {
+        return p.token
+      }
+    }
+    -1
+  }
+
+  // ================================================================ servers
+
+  var fn open(self, session: Int, server: Int) {
+    if self.sessions.has(session) {
+      return // said twice
+    }
+    for other in self.sessions.keys() {
+      if self.server_of(other) == server {
+        self.end(other)
+      }
+    }
+    self.sessions[session] = Session(server)
+  }
+
+  fn server_of(self, session: Int) -> Int {
+    match self.sessions[session] {
+      some(s) -> s.server
+      none -> -1
+    }
+  }
+
+  var fn end(self, session: Int) {
+    self.sessions.remove(session)
+    for lock in self.locks.keys() {
+      var line: List[Place] = []
+      for p in self.locks[lock] ?? [] {
+        if p.session != session {
+          line.push(p)
+        }
+      }
+      self.serve(lock, line)
+    }
+  }
+
+  // ================================================================ as bytes
+
+  fn snapshot(self) -> Bytes {
+    var w = wire.Writer()
+    w.int(self.applied)
+    w.int(self.maps.len())
+    for name in self.maps.keys() {
+      let m = self.maps[name] ?? {}
+      w.text(name)
+      w.int(m.len())
+      for key in m.keys() {
+        match m[key] {
+          some(i) -> {
+            w.text(key)
+            w.bytes(i.value)
+            w.int(i.revision)
+            w.int(i.ttl)
+          }
+          none -> {}
+        }
+      }
+    }
+    w.int(self.locks.len())
+    for name in self.locks.keys() {
+      let line = self.locks[name] ?? []
+      w.text(name)
+      w.int(line.len())
+      for p in line {
+        w.int(p.session)
+        w.int(p.number)
+        w.int(p.token)
+      }
+    }
+    w.int(self.sessions.len())
+    for id in self.sessions.keys() {
+      match self.sessions[id] {
+        some(s) -> {
+          w.int(id)
+          w.int(s.server)
+          w.int(s.low)
+          w.int(s.done.len())
+          for n in s.done.keys() {
+            let a = s.done[n] ?? Answer(false)
+            w.int(n)
+            w.bool(a.ok)
+            w.int(a.revision)
+          }
+        }
+        none -> {}
+      }
+    }
+    w.int(self.disks.len())
+    for d in self.disks {
+      w.bytes(d)
+    }
+    w.done()
+  }
+}
+
+// A State from `snapshot`. The bytes were checked when they came from the
+// disk or the network, so they are what `snapshot` wrote.
+fn restored(data: Bytes) -> State {
+  var r = wire.reader(data)
+  var s = State()
+  r.int()
+  s.applied = r.n
+  r.int()
+  for _ in 0..r.n {
+    r.bytes()
+    let name = r.text()
+    var m: Map[String, Item] = {}
+    r.int()
+    for _k in 0..r.n {
+      r.bytes()
+      let key = r.text()
+      r.bytes()
+      let value = r.b
+      r.int()
+      let revision = r.n
+      r.int()
+      m[key] = Item(value, revision, r.n)
+    }
+    s.maps[name] = m
+  }
+  r.int()
+  for _ in 0..r.n {
+    r.bytes()
+    let name = r.text()
+    var line: List[Place] = []
+    r.int()
+    for _p in 0..r.n {
+      r.int()
+      let session = r.n
+      r.int()
+      let number = r.n
+      r.int()
+      line.push(Place(session, number, r.n))
+    }
+    s.locks[name] = line
+  }
+  r.int()
+  for _ in 0..r.n {
+    r.int()
+    let id = r.n
+    r.int()
+    var one = Session(r.n)
+    r.int()
+    one.low = r.n
+    r.int()
+    for _d in 0..r.n {
+      r.int()
+      let n = r.n
+      r.int()
+      let ok = r.n == 1
+      r.int()
+      one.done[n] = Answer(ok, r.n)
+    }
+    s.sessions[id] = one
+  }
+  r.int()
+  for _ in 0..r.n {
+    r.bytes()
+    s.disks.push(r.b)
+  }
+  s
+}
+
+// ================================================================ commands as bytes
+
+fn write(c: Command) -> Bytes {
+  var w = wire.Writer()
+  w.int(c.session)
+  w.int(c.number)
+  w.int(c.low)
+  match c.change {
+    Opened(server) -> {
+      w.int(1)
+      w.int(server)
+    }
+    Ended -> w.int(2)
+    Put(map, key, value, was, ttl) -> {
+      w.int(3)
+      w.text(map)
+      w.text(key)
+      w.bytes(value)
+      w.int(was)
+      w.int(ttl)
+    }
+    Removed(map, key, was) -> {
+      w.int(4)
+      w.text(map)
+      w.text(key)
+      w.int(was)
+    }
+    Queued(lock) -> {
+      w.int(5)
+      w.text(lock)
+    }
+    Left(lock, number) -> {
+      w.int(6)
+      w.text(lock)
+      w.int(number)
+    }
+    Formed(disks) -> {
+      w.int(7)
+      w.int(disks.len())
+      for d in disks {
+        w.bytes(d)
+      }
+    }
+    Replaced(server, disk) -> {
+      w.int(8)
+      w.int(server)
+      w.bytes(disk)
+    }
+  }
+  w.done()
+}
+
+// none: not a command.
+fn read(data: Bytes) -> Command? {
+  var r = wire.reader(data)
+  r.int()
+  let session = r.n
+  r.int()
+  let number = r.n
+  r.int()
+  let low = r.n
+  r.int()
+  let kind = r.n
+  var change = Ended
+  if kind == 1 {
+    r.int()
+    change = Opened(r.n)
+  } else if kind == 3 {
+    r.bytes()
+    let map = r.text()
+    r.bytes()
+    let key = r.text()
+    r.bytes()
+    let value = r.b
+    r.int()
+    let was = r.n
+    r.int()
+    change = Put(map, key, value, was, r.n)
+  } else if kind == 4 {
+    r.bytes()
+    let map = r.text()
+    r.bytes()
+    let key = r.text()
+    r.int()
+    change = Removed(map, key, r.n)
+  } else if kind == 5 {
+    r.bytes()
+    change = Queued(r.text())
+  } else if kind == 6 {
+    r.bytes()
+    let lock = r.text()
+    r.int()
+    change = Left(lock, r.n)
+  } else if kind == 7 {
+    var disks: List[Bytes] = []
+    r.int()
+    for _ in 0..r.n {
+      r.bytes()
+      if r.bad {
+        return none
+      }
+      disks.push(r.b)
+    }
+    change = Formed(disks)
+  } else if kind == 8 {
+    r.int()
+    let server = r.n
+    r.bytes()
+    change = Replaced(server, r.b)
+  } else if kind != 2 {
+    return none
+  }
+  if not r.whole() {
+    return none
+  }
+  Command(session, number, low, change)
+}
