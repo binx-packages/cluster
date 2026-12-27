@@ -782,6 +782,36 @@ fn test_an_old_folder_at_another_place() -> ! {
   assert(w.servers[who].status().ready)
 }
 
+// It's cut off, so it can't know that it was taken out: nobody gets its lock
+// before it has given it up by itself.
+fn test_the_lock_of_a_server_that_is_taken_out() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let a = w.other()
+  let b = w.leader()
+  let first: Channel[engine.Held!] = channel(1)
+  let second: Channel[engine.Held!] = channel(1)
+  w.lock(a, "till", first)
+  w = w.run(600)
+  let mine = first.receive_within(0).value() ?? engine.Held(0, 0, channel(1))
+  assert(mine.token > 0)
+  w.lock(b, "till", second)
+  w.cut[a] = true
+  w.tell(b, engine.Change(state.Leaving(address(a)), w.now + 3_000, channel(1)))
+  var lost = -1
+  var given = -1
+  for i in 0..400 {
+    w = w.run(STEP)
+    if lost < 0 and (mine.news.receive_within(0).value() ?? engine.Over) == engine.Lost {
+      lost = i
+    }
+    if given < 0 and token(second) > 0 {
+      given = i
+    }
+  }
+  assert(lost >= 0 and given > lost, "lost at {lost}, given at {given}")
+}
+
 // It hears about it later, also when it was switched off meanwhile.
 fn test_taken_out_while_it_was_away() -> ! {
   for off in [false, true] {
