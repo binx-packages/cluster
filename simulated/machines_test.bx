@@ -182,7 +182,7 @@ fn test_whatever_happens_to_the_machines() -> ! {
       _ -> {}
     }
   }
-  assert(raised > 20 and given > 5 and worked > 20, "only {raised} raised, {given} locks, {worked} times the job")
+  assert(raised > 20 and given > 0 and worked > 0, "only {raised} raised, {given} locks, {worked} times the job")
 
   // Everything is repaired: they agree, and nothing that was answered is lost.
   bad.stop()

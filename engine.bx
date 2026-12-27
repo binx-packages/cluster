@@ -315,8 +315,9 @@ type Engine {
       match self.waiting[n] {
         some(w) -> {
           if not w.held and self.now >= w.until {
+            let why = self.state.holds(w.name, self.session, n) >= 0 ? "it's still taken" : self.no_answer(false)
             self.unlock(w.name, n)
-            let e: Held! = Unavailable("the lock \"{w.name}\" is taken")
+            let e: Held! = Unavailable(why)
             w.answer.send(e)
           }
         }

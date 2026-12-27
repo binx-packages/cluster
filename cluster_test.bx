@@ -1,5 +1,8 @@
 import cluster
+import env
 import fs
+import os
+import process
 import time
 
 type Cart {
@@ -123,4 +126,251 @@ fn test_three_servers() -> ! {
   assert_eq(gone ?? -1, -1)
   teams[0].leave()
   teams[2].leave()
+}
+
+// A job that says which server does it, and fails now and then.
+fn job(who: Int, done: Channel[Int], fails: Bool) -> ! {
+  done.send(who)
+  time.sleep(30)
+  if fails {
+    return Unavailable("the printer is off")
+  }
+}
+
+fn forever(who: Int, done: Channel[Int]) -> ! {
+  while true {
+    done.send(who)
+    time.sleep(20)
+  }
+}
+
+fn test_a_job_moves_when_its_server_leaves() -> ! {
+  let teams = three("jobs", 27420)
+  let done: Channel[Int] = channel()
+  for i in 0..3 {
+    teams[i].lead("invoices", fn() => forever(i, done))
+  }
+  let first = done.receive_within(9_000).value() ?? -1
+  assert(first >= 0, "nobody does it")
+  for _ in 0..20 {
+    assert_eq(done.receive_within(1_000).value() ?? -1, first)
+  }
+  teams[first].leave()
+  var next = first
+  for _ in 0..200 {
+    if next == first {
+      next = done.receive_within(5_000).value() ?? -1
+    }
+  }
+  assert(next >= 0 and next != first, "{next}")
+  for t in teams {
+    t.leave()
+  }
+}
+
+fn test_a_job_that_fails_starts_again() -> ! {
+  let said: Channel[String] = channel()
+  let team = cluster.team("again", ["127.0.0.1:27400"]).folder("{fs.temp_dir()}/again-{time.now_ms()}").rest(10).on_trouble(fn(what) => said.send(what)).join()
+  let done: Channel[Int] = channel()
+  let p = team.lead("invoices", fn() => job(0, done, true))
+  for _ in 0..3 {
+    assert_eq(done.receive_within(5_000).value() ?? -1, 0)
+  }
+  assert_eq(said.receive_within(5_000).value() ?? "", "the job \"invoices\" will start again: the printer is off")
+
+  // Stopped: it's over, and others can have the lock.
+  p.stop()
+  let _ = p.wait()
+  time.sleep(100)
+  while (done.receive_within(0).value() ?? -1) == 0 {}
+  assert_eq(done.receive_within(200).value() ?? -1, -1)
+  let q = team.lead("invoices", fn() => job(1, done, false))
+  assert_eq(done.receive_within(5_000).value() ?? -1, 1)
+  q.stop()
+  team.leave()
+}
+
+fn test_watching() -> ! {
+  let team = alone("watch")
+  assert(team.ready(3_000))
+  let carts: cluster.SharedMap[String, Int] = team.map("carts")
+  let seen: Channel[String] = channel()
+  let p = carts.watch(fn(key, value) => seen.send("{key} {value ?? -1}"))
+  carts.set("ana", 5)
+  carts.remove("ana")
+  carts.set_for("bob", 7, 150)
+  for want in ["ana 5", "ana -1", "bob 7", "bob -1"] {
+    assert_eq(seen.receive_within(3_000).value() ?? "nothing", want)
+  }
+  p.stop()
+  let _ = p.wait()
+  time.sleep(50)
+  carts.set("ana", 6)
+  assert_eq(seen.receive_within(100).value() ?? "nothing", "nothing")
+  team.leave()
+}
+
+// ================================================================ what goes wrong
+
+fn refused(s: cluster.Settings) -> String {
+  match s.join() {
+    ok(_) -> "joined"
+    err(e) -> e.message
+  }
+}
+
+fn test_settings_that_cant_work() -> ! {
+  let three = ["127.0.0.1:27430", "127.0.0.1:27431", "127.0.0.1:27432"]
+  let good = cluster.team("shop", three).me(three[0]).key(KEY).folder("{fs.temp_dir()}/refused")
+  assert_eq(refused(cluster.team("", three)), "a team needs a name, without \"/\"")
+  assert_eq(refused(cluster.team("a/b", three)), "a team needs a name, without \"/\"")
+  assert_eq(refused(cluster.team("shop", [])), "the team \"shop\" has no servers")
+  assert_eq(refused(cluster.team("shop", ["here"])), "\"here\" isn't a server's address: write \"10.0.0.1:7400\"")
+  assert_eq(refused(cluster.team("shop", ["a:1", "a:1"])), "\"a:1\" is twice in the list")
+  assert(refused(cluster.team("shop", three)).starts_with("the team \"shop\" needs a key: put the output of `openssl rand -hex 32`"))
+  assert(refused(good.key("latte")).contains("has a key of 5 characters, too short"))
+  assert_eq(refused(good.timeout(0)), "a time, a size or a number of changes must be 1 or more, not 0")
+  assert_eq(refused(good.lease(500)), "a lease of 500 ms is too short: a new leader can take 2000 ms")
+  assert(refused(good.me("10.9.9.9:1")).starts_with("this server is \"10.9.9.9:1\", which isn't in the list"))
+  assert(refused(good.me("")).starts_with("several of these addresses are this computer's"))
+  assert(refused(cluster.team("shop", ["192.0.2.1:1", "192.0.2.2:1"]).key(KEY)).starts_with("none of these addresses is this computer's"))
+
+  // Its folder can't be made: the port is free again.
+  fs.write("{fs.temp_dir()}/a-file", "")
+  assert(refused(good.folder("{fs.temp_dir()}/a-file/x")) != "joined")
+  let team = good.max_message(1_000_000).snapshot_after(500).listen("127.0.0.1:27430").join()
+  assert(not team.ready(100))
+  team.within(150).lock("a", fn() => print("no")) catch e {
+    assert(e.message.starts_with("no lock \"a\": no answer from the team in time: 1 of its 3 servers are there, and it needs 2; 127.0.0.1:27431: "), e.message)
+  }
+  team.leave()
+  assert(not team.ready(1_000))
+}
+
+// The addresses say which server this is, and the variables the rest.
+fn test_settings_from_outside() -> ! {
+  env.set("CLUSTER_KEY", KEY)
+  env.set("CLUSTER_FOLDER", "{fs.temp_dir()}/outside")
+  let team = cluster.join("shop", ["127.0.0.1:27433", "192.0.2.2:7400"])
+  assert_eq(team.me, 0)
+  team.leave()
+  env.set("CLUSTER_ME", "{os.hostname()}:27434")
+  env.set("CLUSTER_FOLDER", "{fs.temp_dir()}/outside-2")
+  let other = cluster.join("cafe", ["192.0.2.2:7400", "{os.hostname()}:27434"])
+  assert_eq(other.me, 1)
+  other.leave()
+  env.set("CLUSTER_ME", "")
+  env.set("CLUSTER_FOLDER", "{fs.temp_dir()}/outside-3")
+  let named = cluster.join("bar", ["192.0.2.2:7400", "{os.hostname()}:27434"])
+  assert_eq(named.me, 1)
+  named.leave()
+}
+
+fn crash() -> ! {
+  panic("out of beans")
+}
+
+fn slow(began: Channel[Bool]) -> ! {
+  began.send(true)
+  time.sleep(60_000)
+}
+
+fn asks(team: cluster.Team, began: Channel[Bool]) {
+  team.lock("till", fn() => slow(began)) catch e {
+    print(e.message)
+  }
+}
+
+fn test_work_that_never_ends_well() -> ! {
+  let team = alone("bad")
+  team.lock("till", crash) catch e {
+    assert(e.message.starts_with("the work under \"till\" crashed: out of beans"), e.message)
+  }
+  // Who asked is stopped: the work is too, and the lock is free.
+  let began: Channel[Bool] = channel()
+  let p = spawn asks(team, began)
+  assert(began.receive_within(3_000).value() ?? false)
+  p.stop()
+  let _ = p.wait()
+  team.lock("till", fn() => print("free again"))
+  // Still taken after the time limit.
+  let r = spawn asks(team, began)
+  assert(began.receive_within(3_000).value() ?? false)
+  team.within(200).lock("till", fn() => print("no")) catch e {
+    assert_eq(e.message, "no lock \"till\": it's still taken")
+  }
+  r.stop()
+  let _ = r.wait()
+  // The server leaves while somebody works.
+  let said: Channel[String] = channel()
+  let q = spawn asks_and_says(team, began, said)
+  assert(began.receive_within(3_000).value() ?? false)
+  team.leave()
+  assert_eq(said.receive_within(3_000).value() ?? "", "the work under \"till\" was stopped: this server lost the others, and one of them may have the lock by now")
+  let _ = q.wait()
+  cluster.report("said by a test")
+}
+
+fn asks_and_says(team: cluster.Team, began: Channel[Bool], said: Channel[String]) {
+  team.lock("till", fn() => slow(began)) catch e {
+    said.send(e.message)
+  }
+}
+
+fn test_other_types_and_times() -> ! {
+  let team = alone("types")
+  let numbers: cluster.SharedMap[Int, Int] = team.map("mixed")
+  let texts: cluster.SharedMap[String, String] = team.map("mixed")
+  numbers.set(5, 7)
+  texts.set("ana", "latte")
+  var said: List[String] = []
+  let _ = numbers.all() catch e {
+    said.push(e.message)
+    []
+  }
+  texts.set("5", "x")
+  numbers.set(5, 7)
+  let wrong: cluster.SharedMap[Int, Cart] = team.map("mixed")
+  let _ = wrong.get(5) catch e {
+    said.push(e.message)
+    none
+  }
+  numbers.set_for(1, 1, 0) catch e {
+    said.push(e.message)
+  }
+  assert_eq(said, ["the shared map \"mixed\" has keys of another type, like \"ana\"", "the value of 5 in the shared map \"mixed\" is of another type", "a value is kept for 1 ms or more, not 0"])
+
+  // Somebody else is always faster.
+  let counts: cluster.SharedMap[String, Int] = team.map("counts")
+  let mine: cluster.SharedMap[String, Int] = team.within(300).map("counts")
+  let _ = mine.change("sold", fn(n) => faster(counts, n)) catch e {
+    assert_eq(e.message, "other servers changed \"sold\" of \"counts\" all the time")
+    0
+  }
+  let _ = mine.change("sold", fn(_n) => count(21)) catch e {
+    assert_eq(e.message, "too much")
+    0
+  }
+  team.leave()
+}
+
+fn faster(counts: cluster.SharedMap[String, Int], n: Int?) -> Int! {
+  counts.set("sold", (n ?? 0) + 1)
+  time.sleep(20)
+  n ?? 0
+}
+
+// An engine that stands still.
+fn test_no_answer_at_all() -> ! {
+  let own = spawn time.sleep(60_000)
+  let team = cluster.Team("shop", 0, channel(), own, 10, 10, cluster.report)
+  assert(not team.status().ready)
+  let never: Channel[Int!] = channel()
+  let _ = team.wait_for(never, time.now_ms() - 60_001) catch e {
+    assert_eq(e.message, "no answer from this server's part of the team \"shop\"")
+    0
+  }
+  own.stop()
+  let _ = own.wait()
+  assert(not team.met(1, "disk".to_bytes(), true))
 }

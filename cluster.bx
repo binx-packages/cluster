@@ -395,7 +395,7 @@ type Team {
     }
     match result.receive_within(0) {
       Message(r) -> r
-      _ -> Unavailable("the lock \"{name}\" is lost")
+      _ -> Unavailable("the lock \"{name}\" is lost") // can't happen: `keep` always sends one
     }
   }
 
@@ -476,7 +476,7 @@ private fn keep[T](team: Team, lock: String, name: String, until: Int, work: fn(
   let answer: Channel[engine.Held!] = channel(1)
   team.inbox.send(engine.Lock(lock, until, answer))
   let held = team.wait_for(answer, until) catch e {
-    let failed: T! = e
+    let failed: T! = Unavailable("no lock \"{name}\": {e.message}")
     result.send(failed)
     return
   }

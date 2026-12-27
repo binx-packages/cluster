@@ -5,6 +5,7 @@
 
 import engine
 import fs
+import process
 import state
 import crypto
 
@@ -371,6 +372,9 @@ fn test_a_lost_disk() -> ! {
   fs.remove_all(w.folders[who])
   w = w.started(who)
   assert(w.servers[who].state.disks.len() == 0)
+  // Nobody took it in yet, so its vote is worth nothing.
+  w = w.run(200)
+  assert(not w.servers[who].raft.voter and w.servers[who].state.disks.len() == 0)
   w = w.run(8_000)
   assert_eq(w.servers[who].state.maps, w.servers[me].state.maps)
   assert_eq(w.servers[who].state.disks[who], w.servers[who].store.disk)
@@ -438,6 +442,128 @@ fn test_a_lock_nobody_gives_back_in_time() -> ! {
   w = w.run(1_000)
   assert_eq(token(second), -1)
   assert_eq((w.servers[0].state.locks["invoices"] ?? []).len(), 1)
+}
+
+// ================================================================ promises
+
+fn test_no_promise_to_a_session_that_is_being_ended() -> ! {
+  var w = world(1)
+  w = w.run(1_000)
+  var e = w.servers[0]
+  let session = e.session
+  e.question(0, 900, session)
+  assert_eq(e.questions.len(), 1)
+  e.questions = []
+  e.now += 3_000
+  e.leases()
+  e.question(0, 901, session)
+  assert_eq(e.questions.len(), 0)
+}
+
+// The leader's answer counts up to entry 9, and this server is at 5: its
+// session may have ended in between.
+fn test_a_promise_counts_once_all_before_it_is_applied() -> ! {
+  var w = world(1)
+  w = w.run(1_000)
+  var e = w.servers[0]
+  e.sure = 0
+  e.promises = []
+  e.query = 50
+  e.asked = {50: e.now}
+  e.told(50, e.state.applied + 1)
+  e.believe()
+  assert_eq(e.sure, 0)
+  e.state.applied += 1
+  e.believe()
+  assert_eq(e.sure, e.now + 2_000)
+  assert_eq(e.promises.len(), 0)
+}
+
+// ================================================================ a server that was away too long
+
+let UNSURE = "this server was cut off from the team for too long. The change was sent, and may have happened"
+
+// `changes`: how many the others make meanwhile. Many become a snapshot, so
+// the server that comes back can't see what happened to its own.
+fn cut_off(changes: Int) -> String! {
+  var w = world(3)
+  w = w.run(4_000)
+  let away = w.other()
+  let me = w.leader()
+  let sent: Channel[state.Answer!] = channel(1)
+  let later: Channel[state.Answer!] = channel(1)
+  let lock: Channel[engine.Held!] = channel(1)
+  w.tell(away, engine.Trouble(me, "no route"))
+  // Sent just before the cut, and asked after it.
+  w.tell(away, engine.Change(state.Put("carts", "sent", "x".to_bytes(), 0, 0), w.now + 60_000, sent))
+  w = w.run(STEP)
+  w.cut[away] = true
+  w = w.run(3_000)
+  assert(not w.servers[away].status().ready)
+  w.tell(away, engine.Change(state.Put("carts", "later", "y".to_bytes(), 0, 0), w.now + 60_000, later))
+  w.tell(away, engine.Lock("order-17", w.now + 60_000, lock))
+  for i in 0..changes {
+    w.put(me, "k{i % 7}", "v{i}", channel(1))
+    w = w.run(60)
+  }
+  assert_eq(w.servers[me].raft.base > 0, changes > 30)
+  w.cut[away] = false
+  w = w.run(5_000)
+  assert(token(lock) > 0)
+  let end = answer(later)
+  assert(end == UNSURE or has(w, me, "later"))
+  "{answer(sent)}, {end}"
+}
+
+fn test_a_server_that_was_cut_off_too_long() -> ! {
+  assert_eq(cut_off(3), "ok, ok")
+  // The one that was on its way counted, but how would this server know?
+  assert_eq(cut_off(60), "{UNSURE}, {UNSURE}")
+}
+
+// ================================================================ a disk that fails
+
+fn test_the_disk_fails() -> ! {
+  let w = world(1)
+  var e = w.servers[0]
+  e.store.file.close()
+  let inbox: Channel[engine.Event] = channel()
+  let said: Channel[String] = channel()
+  let met: Channel[Bool!] = channel(1)
+  let a: Channel[state.Answer!] = channel(1)
+  let b: Channel[Map[String, state.Item]!] = channel(1)
+  let c: Channel[engine.Held!] = channel(1)
+  let d: Channel[state.Answer!] = channel(1)
+  let f: Channel[Map[String, state.Item]!] = channel(1)
+  let g: Channel[engine.Held!] = channel(1)
+  let news: Channel[engine.News] = channel()
+  let status: Channel[engine.Status] = channel(1)
+  let done: Channel[Bool] = channel(1)
+  // Some are waiting already...
+  e.take(engine.Change(state.Ended, e.now + 60_000, a))
+  e.take(engine.Look("carts", "", true, true, e.now + 60_000, b))
+  e.take(engine.Lock("a", e.now + 60_000, c))
+  e.waiting[77] = engine.Waiting("b", e.now, channel(1), news, true)
+  let p = spawn engine.run(e, inbox, fn(what) => said.send(what))
+  let what = said.receive_within(5_000).value() ?? "nothing"
+  assert(what.starts_with("this server left the team \"shop\", its disk failed: "), what)
+  // ...and others ask later.
+  inbox.send(engine.Met(0, "disk".to_bytes(), true, met))
+  inbox.send(engine.Change(state.Ended, 0, d))
+  inbox.send(engine.Look("carts", "", true, true, 0, f))
+  inbox.send(engine.Lock("a", 0, g))
+  inbox.send(engine.Unwatch(1))
+  inbox.send(engine.Ask(status))
+  inbox.send(engine.Stop(done))
+  assert(done.receive_within(5_000).value() ?? false)
+  let _ = p.wait()
+  assert(not (met.receive_within(0).value() ?? true))
+  assert(answer(a) != "waiting" and answer(d) != "waiting")
+  assert(seen(b, "x") != "waiting" and seen(f, "x") != "waiting")
+  assert_eq(token(c), -1)
+  assert_eq(token(g), -1)
+  assert((news.receive_within(0).value() ?? engine.Over) == engine.Lost)
+  assert(not (status.receive_within(0).value() ?? engine.Status([], true)).ready)
 }
 
 // ================================================================ anything at any time
