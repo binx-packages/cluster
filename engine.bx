@@ -133,7 +133,7 @@ private type Watcher {
 }
 
 // Another server.
-private type Peer {
+type Peer {
   mail: Channel[Bytes]
   strange: Bytes // the new folder it came back with
   good: Bool = false // it's really that server: its messages count
@@ -181,6 +181,7 @@ type Engine {
   questions: List[Question] = []
   heard: Map[Int, Int] = {} // each session, and when it was last heard
   ending: Map[Int, Bool] = {} // sessions that are being ended: no promises to them
+  leaving: Map[String, Int] = {} // servers on their way out, and since when they get no promises
   expiries: List[Expiry] = []
 
   // The others.
@@ -415,6 +416,7 @@ type Engine {
       self.me = place
       self.raft = agree.started(agree.Raft(me: place, size: book.len(), chance: self.raft.chance, base_voters: voters))
     }
+    self.raft.grow((1 << book.len()) - 1)
     self.joining = true
     self.open(book)
     match self.peers[from] {
@@ -439,8 +441,9 @@ type Engine {
       self.leases()
       self.expire()
     }
-    // A lock is given up a while before it's certain that others get it.
-    if self.now >= self.sure - self.setup.lease / 4 {
+    // A lock is given up a while before it's certain that others get it, and
+    // at once on the way out.
+    if self.now >= self.sure - self.setup.lease / 4 or self.me < self.members.len() and self.members[self.me].leaving {
       for n in self.waiting.keys() {
         self.lose(n)
       }
@@ -598,7 +601,7 @@ type Engine {
       some(p) -> {
         var q = p
         if yes {
-          q.good = self.formed() or self.same_list(who)
+          q.good = q.good or self.formed() or self.same_list(who)
           q.known = q.known or who.called and self.same_list(who)
           q.why = q.good ? "" : "it was started with another list of servers"
         } else {
@@ -975,6 +978,7 @@ type Engine {
     self.questions = []
     self.heard = {}
     self.ending = {}
+    self.leaving = {}
     self.expiries = []
     for name in self.state.maps.keys() {
       let m = self.state.maps[name] ?? {}
@@ -1012,11 +1016,22 @@ type Engine {
     }
     let counts = self.raft.votes_of(i)
     if m.leaving {
-      // First it stops counting, then it's out.
+      // First it stops counting. Then it gets no more promises, and once the
+      // last one is over (its locks can't be its own any more) it's out.
       if counts and self.raft.steady() {
         self.raft.propose_team(nothing(), self.raft.voters ^ 1 << i)
       } else if not counts and self.raft.steady() {
-        self.propose(state.Gone(i))
+        for s in self.state.sessions.keys() {
+          if self.state.server_of(s) == i {
+            self.ending[s] = true
+          }
+        }
+        let since = self.leaving[m.address] ?? self.now
+        self.leaving[m.address] = since
+        if self.now - since > self.setup.lease + 2 * self.setup.tick {
+          self.leaving.remove(m.address)
+          self.propose(state.Gone(i))
+        }
       }
       return
     }

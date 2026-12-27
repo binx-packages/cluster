@@ -267,6 +267,7 @@ type Raft {
 
   // Server `who` has a new, empty disk: nothing it ever said yes to counts.
   var fn renew(self, who: Int) {
+    self.grow(1 << who)
     if self.role == Leader {
       self.matched[who] = 0
       self.next[who] = self.last() + 1
