@@ -1,0 +1,675 @@
+/*
+  cluster.bx: several servers that work as one team.
+
+    let team = cluster.join("shop", ["10.0.0.1:7400", "10.0.0.2:7400", "10.0.0.3:7400"])
+
+    team.lead("invoices", send_invoices)               // runs on one server at a time
+    team.lock("order-17", fn() => charge(17))          // one server at a time
+    let carts: cluster.SharedMap[String, Cart] = team.map("carts")
+    carts.set("ana", cart)                             // every server has it
+
+  Every server runs the same program, with the same list. As long as more
+  than half of them are there and reach each other, everything works; when
+  too few are left, calls fail instead of guessing.
+
+  The parts: agree.bx (which changes count, in which order), store.bx (the
+  disk), state.bx (what the changes mean), link.bx (the network) and
+  engine.bx (the process that owns them).
+*/
+
+import crypto
+import engine
+import env
+import json
+import link
+import net
+import os
+import process
+import state
+import time
+
+let FOREVER = 9_000_000_000_000_000
+
+// ================================================================ joining
+
+type Settings {
+  name: String
+  servers: List[String]
+  tell: fn(String)
+  own: String = ""
+  secret: String = ""
+  at: String = ""
+  listen_at: String = ""
+  time_limit: Int = 10_000
+  lease_ms: Int = 10_000
+  tick_ms: Int = 100
+  patience: Int = 3_000
+  pause: Int = 1_000
+  changes: Int = 10_000
+  message: Int = 268_435_456
+
+  // Which address in the list is this server's. Only needed when it can't
+  // be seen from the list: behind a load balancer, or with several servers
+  // on one computer. Also the variable CLUSTER_ME.
+  fn me(self, address: String) -> Settings {
+    var s = self
+    s.own = address
+    s
+  }
+
+  // The team's key: the same on every server, and nobody else's. Also the
+  // variable CLUSTER_KEY.
+  fn key(self, secret: String) -> Settings {
+    var s = self
+    s.secret = secret
+    s
+  }
+
+  // Where this server keeps what it knows. Also CLUSTER_FOLDER.
+  fn folder(self, path: String) -> Settings {
+    var s = self
+    s.at = path
+    s
+  }
+
+  // The address to listen on, when it isn't the one the others call.
+  fn listen(self, address: String) -> Settings {
+    var s = self
+    s.listen_at = address
+    s
+  }
+
+  // How long a call may take before it fails: 10 seconds.
+  fn timeout(self, ms: Int) -> Settings {
+    var s = self
+    s.time_limit = ms
+    s
+  }
+
+  // How long a server may be silent before its locks go to others: 10
+  // seconds. The same on every server.
+  fn lease(self, ms: Int) -> Settings {
+    var s = self
+    s.lease_ms = ms
+    s
+  }
+
+  // The team's pulse: a leader that is silent for 10 to 20 beats is
+  // replaced. 100 ms; more for servers that are far apart.
+  fn beat(self, ms: Int) -> Settings {
+    var s = self
+    s.tick_ms = ms
+    s
+  }
+
+  // How long to wait for another server, to connect or to hear from it,
+  // before the connection is made again: 3 seconds.
+  fn silence(self, ms: Int) -> Settings {
+    var s = self
+    s.patience = ms
+    s
+  }
+
+  // How long `lead` waits before a job that ended starts again: 1 second.
+  fn rest(self, ms: Int) -> Settings {
+    var s = self
+    s.pause = ms
+    s
+  }
+
+  // Changes kept one by one before they're written as one snapshot: 10,000.
+  fn snapshot_after(self, changes: Int) -> Settings {
+    var s = self
+    s.changes = changes
+    s
+  }
+
+  // The biggest message between servers, in bytes: 256 MB. A server that
+  // missed a lot gets everything the team shares in one.
+  fn max_message(self, bytes: Int) -> Settings {
+    var s = self
+    s.message = bytes
+    s
+  }
+
+  // Who hears about trouble nobody asked about, like a `lead` job that
+  // failed. It's printed otherwise.
+  fn on_trouble(self, tell: fn(String)) -> Settings {
+    var s = self
+    s.tell = tell
+    s
+  }
+
+  // Starts this server. It comes back at once: the first call waits for
+  // the others, or `team.ready(ms)` does.
+  fn join(self) -> Team! {
+    let s = self.filled()
+    s.check()?
+    let me = s.which()
+    let listener = s.listener(me)
+    let n = s.servers.len()
+    var mails: List[Channel[Bytes]] = []
+    for _ in 0..n {
+      mails.push(channel())
+    }
+    let folder = s.at == "" ? "cluster/{s.name}-{me + 1}" : s.at
+    let server = engine.start(engine.Setup(
+      team: s.name,
+      me: me,
+      servers: s.servers,
+      key: s.secret.to_bytes(),
+      folder: folder,
+      tick: s.tick_ms,
+      patience: s.patience,
+      lease: s.lease_ms,
+      keep: s.changes,
+      max: s.message,
+    ), mails) catch e {
+      close(listener)
+      return e
+    }
+    let l = link.Link(s.name, me, s.secret.to_bytes(), server.store.disk, s.patience, s.message)
+    let inbox: Channel[engine.Event] = channel()
+    let own = spawn engine.run(server, inbox, s.tell)
+    let team = Team(s.name, me, inbox, own, s.time_limit, s.pause, s.tell)
+    match listener {
+      some(x) -> {
+        spawn link.accept(l, x, fn(who, disk) => team.met(who, disk, true), fn(who, data) => team.heard(who, data), fn(who, why) => team.trouble(who, why))
+        for i in 0..n {
+          if i != me {
+            spawn link.send(l, i, s.servers[i], mails[i], fn(who, disk) => team.met(who, disk, false), fn(who, why) => team.trouble(who, why))
+          }
+        }
+      }
+      none -> {}
+    }
+    spawn tidy(own, listener, mails)
+    team
+  }
+
+  // What wasn't set comes from the variables.
+  private fn filled(self) -> Settings {
+    var s = self
+    if s.own == "" {
+      s.own = env.get("CLUSTER_ME") ?? ""
+    }
+    if s.secret == "" {
+      s.secret = env.get("CLUSTER_KEY") ?? ""
+    }
+    if s.at == "" {
+      s.at = env.get("CLUSTER_FOLDER") ?? ""
+    }
+    s
+  }
+
+  private fn check(self) -> ! {
+    if self.name == "" or self.name.contains("/") {
+      return Invalid("a team needs a name, without \"/\"")
+    }
+    if self.servers.len() == 0 {
+      return Invalid("the team \"{self.name}\" has no servers")
+    }
+    for i in 0..self.servers.len() {
+      let _ = link.split(self.servers[i])
+      if self.servers.slice(0, i).contains(self.servers[i]) {
+        return Invalid("\"{self.servers[i]}\" is twice in the list")
+      }
+    }
+    if self.servers.len() > 1 and self.secret.len() < 32 {
+      let what = self.secret == "" ? "needs a key" : "has a key of {self.secret.len()} characters, too short to be safe"
+      return Invalid("the team \"{self.name}\" {what}: put the output of `openssl rand -hex 32` in the variable CLUSTER_KEY, the same on every server")
+    }
+    for n in [self.time_limit, self.lease_ms, self.tick_ms, self.patience, self.changes, self.message] {
+      if n < 1 {
+        return Invalid("a time, a size or a number of changes must be 1 or more, not {n}")
+      }
+    }
+    if self.lease_ms < 20 * self.tick_ms {
+      return Invalid("a lease of {self.lease_ms} ms is too short: a new leader can take {20 * self.tick_ms} ms")
+    }
+  }
+
+  // This server's place in the list.
+  private fn which(self) -> Int! {
+    if self.own != "" {
+      match self.servers.find(self.own) {
+        some(i) -> {
+          return i
+        }
+        none -> {
+          return Invalid("this server is \"{self.own}\", which isn't in the list: {self.servers.join(", ")}")
+        }
+      }
+    }
+    if self.servers.len() == 1 {
+      return 0
+    }
+    var mine: List[Int] = []
+    for i in 0..self.servers.len() {
+      if here(link.split(self.servers[i]).host) {
+        mine.push(i)
+      }
+    }
+    if mine.len() != 1 {
+      let what = mine.len() == 0 ? "none of these addresses is this computer's" : "several of these addresses are this computer's"
+      return Invalid("{what}: {self.servers.join(", ")}. Say which one this server is, with `.me(\"{self.servers[0]}\")` or the variable CLUSTER_ME")
+    }
+    mine[0]
+  }
+
+  // A team of one has nobody to listen to.
+  private fn listener(self, me: Int) -> net.Listener?! {
+    if self.servers.len() == 1 {
+      return none
+    }
+    let at = link.split(self.listen_at == "" ? self.servers[me] : self.listen_at)
+    if self.listen_at != "" or here(at.host) and at.host != os.hostname() {
+      return net.listen_on(at.host, at.port)?
+    }
+    net.listen_at(at.port)?
+  }
+}
+
+private fn report(what: String) {
+  print("cluster: {what}")
+}
+
+private fn close(listener: net.Listener?) {
+  match listener {
+    some(l) -> l.close_listener()
+    none -> {}
+  }
+}
+
+// Is this one of this computer's addresses?
+private fn here(host: String) -> Bool {
+  if host == os.hostname() {
+    return true
+  }
+  let l = net.listen_on(host, 0) catch _ {
+    return false
+  }
+  l.close_listener()
+  true
+}
+
+// Once this server has left, or its engine died, nothing of it stays.
+private fn tidy(own: Process, listener: net.Listener?, mails: List[Channel[Bytes]]) {
+  let _ = own.wait()
+  close(listener)
+  for m in mails {
+    m.close()
+  }
+}
+
+// A team, before this server joins it: for the settings above.
+fn team(name: String, servers: List[String]) -> Settings {
+  Settings(name, servers, report)
+}
+
+// Joins with the usual settings, and the key from CLUSTER_KEY.
+fn join(name: String, servers: List[String]) -> Team! {
+  team(name, servers).join()
+}
+
+// ================================================================ the team
+
+type Team {
+  name: String
+  me: Int
+  inbox: Channel[engine.Event]
+  own: Process
+  limit: Int
+  pause: Int
+  tell: fn(String)
+
+  // The same team, with another time limit for its calls:
+  // `team.within(500).lock(...)`.
+  fn within(self, ms: Int) -> Team {
+    var t = self
+    t.limit = ms
+    t
+  }
+
+  // Can changes be made? Waits up to `ms` for it.
+  fn ready(self, ms: Int) -> Bool {
+    let end = time.now_ms() + ms
+    while not self.status().ready {
+      if time.now_ms() >= end or self.own.ended() {
+        return false
+      }
+      time.sleep(20)
+    }
+    true
+  }
+
+  // The servers: which ones this one reaches, and which one leads.
+  fn status(self) -> engine.Status {
+    let answer: Channel[engine.Status] = channel(1)
+    self.inbox.send(engine.Ask(answer))
+    let end = time.now_ms() + self.limit
+    while not self.own.ended() and time.now_ms() < end {
+      match answer.receive_within(200) {
+        Message(s) -> {
+          return s
+        }
+        _ -> {}
+      }
+    }
+    engine.Status([], false)
+  }
+
+  // Leaves the team, and hands its locks and jobs to the others at once.
+  // Also what a server should do before it stops.
+  fn leave(self) {
+    let done: Channel[Bool] = channel(1)
+    self.inbox.send(engine.Stop(done))
+    let _ = self.own.wait()
+  }
+
+  // ---------------------------------------------------------------- maps
+
+  // What every server shares under `name`.
+  fn map[K, V](self, name: String) -> SharedMap[K, V] {
+    SharedMap(self, name)
+  }
+
+  // ---------------------------------------------------------------- locks
+
+  // Does the work on one server at a time. It fails when the lock is still
+  // taken after the time limit, and stops the work if this server loses the
+  // others, before one of them can get the lock.
+  fn lock(self, name: String, work: fn() -> !) -> ! {
+    let _ = self.lock_with(name, fn(_token) => did(work))
+  }
+
+  // The same, for work that has a result. `token` is bigger each time the
+  // lock is given: a database or a service that refuses a smaller one than
+  // it has seen is safe even from a server that stood still for minutes.
+  fn lock_with[T](self, name: String, work: fn(Int) -> T!) -> T! {
+    let result: Channel[T!] = channel(1)
+    let me = process.current()
+    let keeper = spawn keep(self, "lock:{name}", name, time.now_ms() + self.limit, work, me, result)
+    match keeper.wait() {
+      _ -> {}
+    }
+    match result.receive_within(0) {
+      Message(r) -> r
+      _ -> Unavailable("the lock \"{name}\" is lost")
+    }
+  }
+
+  // Runs `work` on one of the servers, for as long as the team is there:
+  // when that server is gone, another one takes over. When the work ends or
+  // fails, it starts again after a pause, maybe somewhere else.
+  @ignorable
+  fn lead(self, name: String, work: fn() -> !) -> Process {
+    let p = spawn leading(self, name, work)
+    p
+  }
+
+  // ---------------------------------------------------------------- inside
+
+  // Waits for an answer of the engine, which always comes by `until`,
+  // unless it's gone.
+  fn wait_for[T](self, answer: Channel[T!], until: Int) -> T! {
+    while true {
+      match answer.receive_within(200) {
+        Message(a) -> {
+          return a
+        }
+        _ -> {}
+      }
+      if self.own.ended() {
+        return Unavailable("this server left the team \"{self.name}\"")
+      }
+      if time.now_ms() > until + 60_000 {
+        return Unavailable("no answer from this server's part of the team \"{self.name}\"")
+      }
+    }
+  }
+
+  fn met(self, who: Int, disk: Bytes, called: Bool) -> Bool {
+    let answer: Channel[Bool!] = channel(1)
+    self.inbox.send(engine.Met(who, disk, called, answer))
+    self.wait_for(answer, time.now_ms()) catch _ {
+      false
+    }
+  }
+
+  fn heard(self, who: Int, data: Bytes) -> Bool {
+    self.inbox.send(engine.Heard(who, data))
+    not self.own.ended()
+  }
+
+  fn trouble(self, who: Int, why: String) {
+    self.inbox.send(engine.Trouble(who, why))
+  }
+}
+
+private fn did(work: fn() -> !) -> Bool! {
+  work()
+  true
+}
+
+private fn leading(team: Team, name: String, work: fn() -> !) {
+  let me = process.current()
+  while not team.own.ended() {
+    let result: Channel[Bool!] = channel(1)
+    let keeper = spawn keep(team, "lead:{name}", name, FOREVER, fn(_token) => did(work), me, result)
+    let _ = keeper.wait()
+    let _ = team.wait_for(result, 0) catch e {
+      if not team.own.ended() {
+        let tell = team.tell
+        tell("the job \"{name}\" will start again: {e.message}")
+      }
+      false
+    }
+    time.sleep(team.pause)
+  }
+}
+
+// Gets a lock, does the work in a process of its own, and gives the lock
+// back only once that has ended: when it's done, when `caller` is stopped,
+// or when this server can't be sure of the lock any more.
+private fn keep[T](team: Team, lock: String, name: String, until: Int, work: fn(Int) -> T!, caller: Process, result: Channel[T!]) {
+  let answer: Channel[engine.Held!] = channel(1)
+  team.inbox.send(engine.Lock(lock, until, answer))
+  let held = team.wait_for(answer, until) catch e {
+    let failed: T! = e
+    result.send(failed)
+    return
+  }
+  let done: Channel[T!] = channel(1)
+  let news = held.news
+  let child = spawn labour(work, held.token, done)
+  let watchers = [spawn tells(child, news, engine.Over), spawn tells(caller, news, engine.Gone), spawn tells(team.own, news, engine.Lost)]
+  let _ = news.receive()
+  child.stop()
+  let end = child.wait()
+  for w in watchers {
+    w.stop()
+  }
+  team.inbox.send(engine.Unlock(lock, held.number))
+  match done.receive_within(0) {
+    Message(r) -> result.send(r)
+    _ -> {
+      let why: T! = match end {
+        Crashed(m) -> Failed("the work under \"{name}\" crashed: {m}")
+        _ -> Unavailable("the work under \"{name}\" was stopped: this server lost the others, and one of them may have the lock by now")
+      }
+      result.send(why)
+    }
+  }
+}
+
+private fn labour[T](work: fn(Int) -> T!, token: Int, done: Channel[T!]) {
+  done.send(work(token))
+}
+
+private fn tells(p: Process, news: Channel[engine.News], what: engine.News) {
+  let _ = p.wait()
+  news.send(what)
+}
+
+// ================================================================ shared maps
+
+type Pair[K, V] {
+  key: K
+  value: V
+}
+
+type SharedMap[K, V] {
+  team: Team
+  name: String
+
+  // The value now, as more than half of the servers know it.
+  fn get(self, key: K) -> V?! {
+    self.read(self.look(json.encode(key), false, true), key)
+  }
+
+  // The value as this server knows it: at once, without asking anyone, and
+  // possibly a moment old. What this server set itself is always there.
+  fn nearby(self, key: K) -> V?! {
+    self.read(self.look(json.encode(key), false, false), key)
+  }
+
+  fn has(self, key: K) -> Bool! {
+    self.look(json.encode(key), false, true).len() > 0
+  }
+
+  // Everything in it, as pairs of a key and its value.
+  fn all(self) -> List[Pair[K, V]]! {
+    let items = self.look("", true, true)
+    var all: List[Pair[K, V]] = []
+    for text in items.keys() {
+      let key: K? = json.decode(text)
+      match key {
+        some(k) -> match self.read(items, k)? {
+          some(v) -> all.push(Pair(k, v))
+          none -> {}
+        }
+        none -> {
+          return Invalid("the shared map \"{self.name}\" has keys of another type, like {text}")
+        }
+      }
+    }
+    all
+  }
+
+  // Comes back once more than half of the servers have it on disk.
+  fn set(self, key: K, value: V) -> ! {
+    let _ = self.put(key, value, 0, 0)
+  }
+
+  // Goes by itself after `ms`.
+  fn set_for(self, key: K, value: V, ms: Int) -> ! {
+    if ms < 1 {
+      return Invalid("a value is kept for 1 ms or more, not {ms}")
+    }
+    let _ = self.put(key, value, 0, ms)
+  }
+
+  // Only if there's nothing there: false when there is.
+  fn add(self, key: K, value: V) -> Bool! {
+    self.put(key, value, 1, 0).ok
+  }
+
+  fn remove(self, key: K) -> ! {
+    let _ = self.ask(state.Removed(self.name, json.encode(key), 0))
+  }
+
+  // Changes a value that others may be changing too: `work` gets what's
+  // there, and gives the new one. It's done again when another server was
+  // faster, so it should only calculate. What it fails with comes back, and
+  // then nothing changes.
+  fn change(self, key: K, work: fn(V?) -> V!) -> V! {
+    let end = time.now_ms() + self.team.limit
+    let text = json.encode(key)
+    var latest = false
+    while true {
+      let items = self.look(text, false, latest)
+      let was = match items[text] {
+        some(i) -> i.revision + 2
+        none -> 1
+      }
+      let new = work(self.read(items, key)?)
+      if self.put(key, new, was, 0).ok {
+        return new
+      }
+      if time.now_ms() > end {
+        return Unavailable("other servers changed {text} of \"{self.name}\" all the time")
+      }
+      latest = true
+    }
+  }
+
+  // Calls `work` with each change from now on, wherever it was made: the
+  // key, and its new value (`none`: it was removed). In a process of its
+  // own; `stop()` ends it.
+  @ignorable
+  fn watch(self, work: fn(K, V?)) -> Process {
+    let id = crypto.random_bytes(8).int64_be(0)
+    let events: Channel[state.Event] = channel()
+    self.team.inbox.send(engine.Watch(self.name, id, events))
+    let p = spawn watching(self, events, work)
+    spawn unwatch(self.team, p, id)
+    p
+  }
+
+  // ---------------------------------------------------------------- inside
+
+  private fn look(self, key: String, all: Bool, latest: Bool) -> Map[String, state.Item]! {
+    let answer: Channel[Map[String, state.Item]!] = channel(1)
+    let until = time.now_ms() + self.team.limit
+    self.team.inbox.send(engine.Look(self.name, key, all, latest, until, answer))
+    self.team.wait_for(answer, until)
+  }
+
+  private fn read(self, items: Map[String, state.Item], key: K) -> V?! {
+    match items[json.encode(key)] {
+      some(i) -> self.value(key, i)?
+      none -> none
+    }
+  }
+
+  private fn value(self, key: K, i: state.Item) -> V! {
+    let v: V? = json.decode(i.value.to_string() ?? "")
+    match v {
+      some(x) -> x
+      none -> Invalid("the value of {json.encode(key)} in the shared map \"{self.name}\" is of another type")
+    }
+  }
+
+  private fn put(self, key: K, value: V, was: Int, ms: Int) -> state.Answer! {
+    self.ask(state.Put(self.name, json.encode(key), json.encode(value).to_bytes(), was, ms))
+  }
+
+  private fn ask(self, change: state.Change) -> state.Answer! {
+    let answer: Channel[state.Answer!] = channel(1)
+    let until = time.now_ms() + self.team.limit
+    self.team.inbox.send(engine.Change(change, until, answer))
+    self.team.wait_for(answer, until)
+  }
+}
+
+private fn watching[K, V](map: SharedMap[K, V], events: Channel[state.Event], work: fn(K, V?)) {
+  for e in events {
+    let key: K? = json.decode(e.key)
+    match key {
+      some(k) -> match e.item {
+        some(i) -> {
+          let v: V? = json.decode(i.value.to_string() ?? "")
+          work(k, v)
+        }
+        none -> work(k, none)
+      }
+      none -> {}
+    }
+  }
+}
+
+private fn unwatch(team: Team, p: Process, id: Int) {
+  let _ = p.wait()
+  team.inbox.send(engine.Unwatch(id))
+}

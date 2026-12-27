@@ -1,0 +1,126 @@
+import cluster
+import fs
+import time
+
+type Cart {
+  city: String
+  cents: Int = 0
+}
+
+let KEY = "0123456789abcdef0123456789abcdef"
+
+fn alone(name: String) -> cluster.Team! {
+  cluster.team(name, ["127.0.0.1:27400"]).folder("{fs.temp_dir()}/{name}-{time.now_ms()}").timeout(2_000).rest(20).join()
+}
+
+fn test_a_shared_map() -> ! {
+  let team = alone("maps")
+  assert(team.ready(3_000))
+  let carts: cluster.SharedMap[String, Cart] = team.map("carts")
+  assert_eq((carts.get("ana") ?? Cart("nowhere")).city, "nowhere")
+  carts.set("ana", Cart("Montreal", 525))
+  assert_eq((carts.get("ana") ?? Cart("nowhere")), Cart("Montreal", 525))
+  assert_eq((carts.nearby("ana") ?? Cart("nowhere")), Cart("Montreal", 525))
+  assert(carts.has("ana") and not carts.has("bob"))
+  assert(not carts.add("ana", Cart("Laval")))
+  assert(carts.add("bob", Cart("Laval")))
+  let paid = carts.change("ana", fn(old) => Cart((old ?? Cart("Quebec")).city, 0))
+  assert_eq(paid, Cart("Montreal", 0))
+  assert_eq(carts.all(), [cluster.Pair("ana", Cart("Montreal")), cluster.Pair("bob", Cart("Laval"))])
+  carts.remove("bob")
+  assert(not carts.has("bob"))
+  team.leave()
+}
+
+fn count(n: Int) -> Int! {
+  if n > 20 {
+    return Invalid("too much")
+  }
+  n * 2
+}
+
+fn test_locks() -> ! {
+  let team = alone("locks")
+  team.lock("order-17", fn() => print("charged"))
+  assert_eq(team.lock_with("order-17", fn(_token) => count(17)), 34)
+  let said = team.lock_with("order-17", fn(_token) => count(21)) catch e {
+    assert_eq(e.message, "too much")
+    -1
+  }
+  assert_eq(said, -1)
+  team.leave()
+}
+
+// ================================================================ three servers, for real
+
+fn three(name: String, port: Int) -> List[cluster.Team]! {
+  let base = "{fs.temp_dir()}/{name}-{time.now_ms()}"
+  let servers = ["127.0.0.1:{port}", "127.0.0.1:{port + 1}", "127.0.0.1:{port + 2}"]
+  var teams: List[cluster.Team] = []
+  for i in 0..3 {
+    teams.push(cluster.team(name, servers).me(servers[i]).key(KEY).folder("{base}/{i}").timeout(8_000).lease(2_000).beat(50).silence(800).rest(20).join())
+  }
+  teams
+}
+
+fn hold(team: cluster.Team, inside: Channel[Int], times: Int, done: Channel[Bool]) {
+  for _ in 0..times {
+    team.lock("till", fn() => busy(inside)) catch e {
+      print("no lock: {e.message}")
+    }
+  }
+  done.send(true)
+}
+
+fn busy(inside: Channel[Int]) {
+  inside.send(1)
+  time.sleep(5)
+  inside.send(-1)
+}
+
+fn test_three_servers() -> ! {
+  let teams = three("cafe", 27410)
+  for t in teams {
+    assert(t.ready(8_000), "not ready")
+  }
+  let a: cluster.SharedMap[String, Int] = teams[0].map("stock")
+  let b: cluster.SharedMap[String, Int] = teams[1].map("stock")
+  let c: cluster.SharedMap[String, Int] = teams[2].map("stock")
+  a.set("latte", 5)
+  assert_eq(b.get("latte") ?? 0, 5)
+  assert_eq(c.get("latte") ?? 0, 5)
+  for _ in 0..10 {
+    let _ = b.change("latte", fn(n) => (n ?? 0) + 1)
+    let _ = c.change("latte", fn(n) => (n ?? 0) + 1)
+  }
+  assert_eq(a.get("latte") ?? 0, 25)
+
+  // One at a time, whichever server asks.
+  let inside: Channel[Int] = channel()
+  let done: Channel[Bool] = channel()
+  for t in teams {
+    spawn hold(t, inside, 5, done)
+  }
+  for _ in teams {
+    assert(done.receive_within(9_000).value() ?? false, "a server never got its lock")
+  }
+  var now = 0
+  for _ in 0..30 {
+    now += inside.receive_within(100).value() ?? 100
+    assert(now == 0 or now == 1, "{now} inside")
+  }
+  let s = teams[0].status()
+  assert(s.ready and s.servers.len() == 3)
+
+  // Two are enough.
+  teams[1].leave()
+  a.set("latte", 1)
+  assert_eq(c.get("latte") ?? 0, 1)
+  let gone = b.get("latte") catch e {
+    assert_eq(e.message, "this server left the team \"cafe\"")
+    none
+  }
+  assert_eq(gone ?? -1, -1)
+  teams[0].leave()
+  teams[2].leave()
+}
