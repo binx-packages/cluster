@@ -39,7 +39,15 @@ type Setup {
 type Held {
   number: Int
   token: Int
-  lost: Channel[Bool] // hears when the lock can't be trusted any more
+  news: Channel[News] // `Lost`: the lock can't be trusted any more
+}
+
+// What ends the work under a lock: it's done, whoever asked for it was
+// stopped, or the lock may go to another server.
+enum News {
+  Over
+  Gone
+  Lost
 }
 
 type Server {
@@ -55,7 +63,7 @@ type Status {
 
 enum Event {
   // `called`: it connected to this server (and so it knows this one's folder).
-  Met(who: Int, disk: Bytes, called: Bool, answer: Channel[Bool])
+  Met(who: Int, disk: Bytes, called: Bool, answer: Channel[Bool!])
   Heard(who: Int, data: Bytes)
   Trouble(who: Int, why: String)
   Change(change: state.Change, until: Int, answer: Channel[state.Answer!])
@@ -93,7 +101,7 @@ private type Waiting {
   name: String
   until: Int
   answer: Channel[Held!]
-  lost: Channel[Bool]
+  news: Channel[News]
   held: Bool = false
 }
 
@@ -101,7 +109,7 @@ private type Meeting {
   who: Int
   disk: Bytes
   called: Bool
-  answer: Channel[Bool]
+  answer: Channel[Bool!]
 }
 
 // "Do you still lead, and how far do changes count?", from another server
@@ -190,7 +198,7 @@ type Engine {
       }
       Lock(name, until, answer) -> {
         self.ask(Pending(state.Queued(name), until, channel(1)))
-        self.waiting[self.number] = Waiting(name, until, answer, channel(1))
+        self.waiting[self.number] = Waiting(name, until, answer, channel())
       }
       Unlock(name, number) -> self.unlock(name, number)
       Watch(map, id, to) -> self.watchers.push(Watcher(map, id, to))
@@ -799,7 +807,7 @@ type Engine {
             var v = w
             v.held = true
             self.waiting[n] = v
-            w.answer.send(Held(n, token, w.lost))
+            w.answer.send(Held(n, token, w.news))
           }
         }
         none -> {}
@@ -811,7 +819,7 @@ type Engine {
     match self.waiting[number] {
       some(w) -> {
         if w.held {
-          w.lost.send(true)
+          w.news.send(Lost)
           self.unlock(w.name, number)
         }
       }
@@ -916,7 +924,7 @@ fn start(s: Setup, mails: List[Channel[Bytes]]) -> Engine! {
 }
 
 // The server's life: until it's told to stop, or its disk fails.
-fn run(server: Engine, inbox: Channel[Event]) {
+fn run(server: Engine, inbox: Channel[Event], tell: fn(String)) {
   var e = server
   var next = e.now + e.setup.tick
   while true {
@@ -942,12 +950,14 @@ fn run(server: Engine, inbox: Channel[Event]) {
     }
     // The disk first. When it fails, this server must not go on.
     let met = e.meet() catch why {
+      tell("this server left the team \"{e.setup.team}\", its disk failed: {why.message}")
       broken(e, inbox, why)
       return
     }
     e.store = met
     e.before()
     let kept = e.store.keep(e.raft) catch why {
+      tell("this server left the team \"{e.setup.team}\", its disk failed: {why.message}")
       broken(e, inbox, why)
       return
     }
@@ -980,7 +990,7 @@ private fn broken(e: Engine, inbox: Channel[Event], why: Error) {
   }
   for w in e.waiting.values() {
     if w.held {
-      w.lost.send(true)
+      w.news.send(Lost)
     } else {
       w.answer.send(no_lock)
     }

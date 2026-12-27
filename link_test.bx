@@ -39,10 +39,11 @@ fn meet(met: Channel[String], who: Int, disk: Bytes, welcome: Bool) -> Bool {
 }
 
 // Signs of life are empty.
-fn note(got: Channel[String], from: String, data: Bytes) {
+fn note(got: Channel[String], from: String, data: Bytes) -> Bool {
   if data.len() > 0 {
     got.send("{from}{data.to_string() ?? "?"}")
   }
+  data != "leave".to_bytes()
 }
 
 fn next(ch: Channel[String]) -> String {

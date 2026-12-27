@@ -267,9 +267,9 @@ fn split(address: String) -> Address! {
 
 // ================================================================ being called
 
-// Takes the others' connections, and gives each message to `got`: an empty
-// one only says that the other server is there.
-fn accept(l: Link, listener: net.Listener, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes), trouble: fn(Int, String)) {
+// Takes the others' connections, and gives each message to `got`, until it
+// says false. An empty one only says that the other server is there.
+fn accept(l: Link, listener: net.Listener, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes) -> Bool, trouble: fn(Int, String)) {
   while true {
     match listener.accept() {
       some(conn) -> {
@@ -282,14 +282,14 @@ fn accept(l: Link, listener: net.Listener, met: fn(Int, Bytes) -> Bool, got: fn(
   }
 }
 
-private fn hear(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes), trouble: fn(Int, String)) {
+private fn hear(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes) -> Bool, trouble: fn(Int, String)) {
   listen(l, conn, met, got) catch e {
     trouble(-1, e.message)
   }
   conn.close()
 }
 
-private fn listen(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes)) -> ! {
+private fn listen(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes) -> Bool) -> ! {
   let a = answer(l, conn)
   var line = a.line
   var n = 0
@@ -303,7 +303,9 @@ private fn listen(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(
         if n == 1 and not met(a.who, a.disk) {
           return Conflict("it has another folder than before")
         }
-        got(a.who, data)
+        if not got(a.who, data) {
+          return // this server left
+        }
       }
       none -> {
         return Unauthorized("a message wasn't sealed with this connection's key")
