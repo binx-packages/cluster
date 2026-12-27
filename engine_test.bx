@@ -7,6 +7,7 @@ import engine
 import fs
 import process
 import state
+import time
 import crypto
 
 let STEP = 20 // ms between two turns
@@ -314,6 +315,7 @@ fn test_a_server_that_missed_a_lot_gets_a_snapshot() -> ! {
   let me = w.leader()
   let gone: Channel[state.Answer!] = channel(1)
   w.put(me, "old", "tea", gone)
+  w.put(me, "k0", "tea", channel(1))
   w = w.run(400)
   let watch: Channel[state.Event] = channel()
   w.tell(away, engine.Watch("carts", 1, watch))
@@ -349,8 +351,9 @@ fn test_a_server_that_missed_a_lot_gets_a_snapshot() -> ! {
   }
   assert_eq(removed, 1)
   assert(put >= 7, "{put}")
+  w.tell(away, engine.Watch("carts", 2, watch))
   w.tell(away, engine.Unwatch(1))
-  assert_eq(w.servers[away].watchers.len(), 0)
+  assert_eq(w.servers[away].watchers.len(), 1)
 
   // And after a restart the snapshot is read from the disk.
   w.up[me] = false
@@ -386,6 +389,21 @@ fn test_a_lost_disk() -> ! {
   w.put(who, "ana", "mocha", done)
   w = w.run(4_000)
   assert_eq(answer(done), "ok")
+}
+
+// Two of five are left: they say which ones they miss.
+fn test_the_message_counts_who_is_there() -> ! {
+  var w = world(5)
+  w = w.run(5_000)
+  for i in 2..5 {
+    w.up[i] = false
+  }
+  w.tell(0, engine.Trouble(4, "no route"))
+  w = w.run(6_000)
+  let done: Channel[state.Answer!] = channel(1)
+  w.put(0, "ana", "latte", done)
+  w = w.run(4_000)
+  assert_eq(answer(done), "no answer from the team in time: 2 of its 5 servers are there, and it needs 3; 10.0.0.5:7400: no route")
 }
 
 fn test_values_that_go_by_themselves() -> ! {
@@ -523,9 +541,25 @@ fn test_a_server_that_was_cut_off_too_long() -> ! {
 
 // ================================================================ a disk that fails
 
+// It can't even write down whom it met.
+fn test_the_disk_fails_at_the_first_meeting() -> ! {
+  let w = world(3)
+  var e = w.servers[0]
+  e.store.file.close()
+  let inbox: Channel[engine.Event] = channel()
+  let met: Channel[Bool!] = channel(1)
+  let done: Channel[Bool] = channel(1)
+  inbox.send(engine.Met(1, "disk".to_bytes(), true, met))
+  let p = spawn engine.run(e, inbox, quiet)
+  assert(not (met.receive_within(5_000).value() ?? true))
+  inbox.send(engine.Stop(done))
+  let _ = p.wait()
+}
+
 fn test_the_disk_fails() -> ! {
   let w = world(1)
   var e = w.servers[0]
+  e.now = time.now_ms()
   e.store.file.close()
   let inbox: Channel[engine.Event] = channel()
   let said: Channel[String] = channel()
@@ -543,6 +577,7 @@ fn test_the_disk_fails() -> ! {
   e.take(engine.Change(state.Ended, e.now + 60_000, a))
   e.take(engine.Look("carts", "", true, true, e.now + 60_000, b))
   e.take(engine.Lock("a", e.now + 60_000, c))
+  e.sure = e.now + 60_000
   e.waiting[77] = engine.Waiting("b", e.now, channel(1), news, true)
   let p = spawn engine.run(e, inbox, fn(what) => said.send(what))
   let what = said.receive_within(5_000).value() ?? "nothing"
@@ -741,3 +776,5 @@ fn without(all: List[Holder], server: Int) -> List[Holder] {
 fn test_whatever_happens() -> ! {
   mayhem(250)
 }
+
+fn quiet(_what: String) {}

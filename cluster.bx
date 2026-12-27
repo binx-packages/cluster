@@ -390,13 +390,8 @@ type Team {
     let result: Channel[T!] = channel(1)
     let me = process.current()
     let keeper = spawn keep(self, "lock:{name}", name, time.now_ms() + self.limit, work, me, result)
-    match keeper.wait() {
-      _ -> {}
-    }
-    match result.receive_within(0) {
-      Message(r) -> r
-      _ -> Unavailable("the lock \"{name}\" is lost") // can't happen: `keep` always sends one
-    }
+    let _ = keeper.wait()
+    self.wait_for(result, 0) // it's there: `keep` always leaves one
   }
 
   // Runs `work` on one of the servers, for as long as the team is there:

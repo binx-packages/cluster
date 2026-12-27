@@ -147,9 +147,9 @@ type Engine {
   store: store.Store
   mails: List[Channel[Bytes]]
   now: Int
+  session: Int
   state: state.State = state.State()
 
-  session: Int = 0
   opened: Int = -1 // when it was asked for
   number: Int = 0
   pending: Map[Int, Pending] = {}
