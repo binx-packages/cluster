@@ -1,12 +1,13 @@
 #!/bin/sh
 # Runs the package's tests with coverage: ./test.sh [binx test arguments]
 #
-# Then three simulated machines, under crashes, a network that is cut and
-# wrong clocks: SEEDS different histories (40), three simulated minutes each.
+# Then SEEDS (40) different histories of servers that crash, are cut off,
+# come and go: once inside one test, once as whole programs on simulated
+# machines whose clocks are wrong too.
 set -eu
 cd "$(dirname "$0")"
 
-binx test --coverage --min 100 "$@" *_test.bx
+binx test --timeout 120 --coverage --min 100 "$@" *_test.bx
 
 if [ "$#" -eq 0 ]; then
   binx test --seeds "${SEEDS:-40}" --timeout 120 engine_test.bx

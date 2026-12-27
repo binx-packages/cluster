@@ -1,0 +1,76 @@
+import cluster
+import fs
+import time
+
+let KEY = "0123456789abcdef0123456789abcdef"
+
+fn worker(t: cluster.Team, w: Int, n: Int, done: Channel[Int]) {
+  let m: cluster.SharedMap[String, Int] = t.map("bench")
+  for i in 0..n {
+    m.set("k{w}-{i % 100}", i) catch e { print(e.message) }
+  }
+  done.send(1)
+}
+
+fn reader(t: cluster.Team, n: Int, near: Bool, done: Channel[Int]) {
+  let m: cluster.SharedMap[String, Int] = t.map("bench")
+  for i in 0..n {
+    let _ = (near ? m.nearby("k0-{i % 100}") : m.get("k0-{i % 100}")) catch _ { none }
+  }
+  done.send(1)
+}
+
+fn locker(t: cluster.Team, w: Int, n: Int, done: Channel[Int]) {
+  for _ in 0..n {
+    t.lock("l{w}", fn() => nothing()) catch e { print(e.message) }
+  }
+  done.send(1)
+}
+
+fn nothing() -> ! {}
+
+fn show(what: String, ops: Int, since: Int) {
+  let ms = time.now_ms() - since
+  print("{what}: {ops * 1000 / (ms < 1 ? 1 : ms)} a second ({ms} ms for {ops})")
+}
+
+fn wait_all(done: Channel[Int], n: Int) {
+  for _ in 0..n { let _ = done.receive() }
+}
+
+fn main() -> ! {
+  let base = fs.temp_dir()
+  let servers = ["127.0.0.1:27471", "127.0.0.1:27472", "127.0.0.1:27473"]
+  var teams: List[cluster.Team] = []
+  for i in 0..3 {
+    teams.push(cluster.team("bench", servers).me(servers[i]).key(KEY).folder("{base}/{i}").join())
+  }
+  for t in teams { print("ready {t.ready(9_000)}") }
+  var lead = 0
+  let st = teams[0].status()
+  for i in 0..3 { if st.servers[i].leads { lead = i } }
+  let done: Channel[Int] = channel()
+  for who in [lead, (lead + 1) % 3] {
+    let name = who == lead ? "leader" : "other"
+    var at = time.now_ms()
+    worker(teams[who], 0, 200, done)
+    wait_all(done, 1)
+    show("{name}: set, one at a time", 200, at)
+    at = time.now_ms()
+    for w in 0..100 { spawn worker(teams[who], w, 200, done) }
+    wait_all(done, 100)
+    show("{name}: set, 100 at once", 20_000, at)
+    at = time.now_ms()
+    for _ in 0..100 { spawn reader(teams[who], 200, false, done) }
+    wait_all(done, 100)
+    show("{name}: get, 100 at once", 20_000, at)
+    at = time.now_ms()
+    for _ in 0..100 { spawn reader(teams[who], 1_000, true, done) }
+    wait_all(done, 100)
+    show("{name}: nearby, 100 at once", 100_000, at)
+    at = time.now_ms()
+    for w in 0..100 { spawn locker(teams[who], w, 20, done) }
+    wait_all(done, 100)
+    show("{name}: lock, 100 at once", 2_000, at)
+  }
+}

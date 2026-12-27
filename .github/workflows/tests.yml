@@ -1,0 +1,37 @@
+# Every push and pull request runs the package's tests on Linux and macOS,
+# with 100% coverage required, then random histories of crashes and cut
+# networks (test.sh). Once a week with more of them, and with the newest BinX.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 6 * * 1"
+
+jobs:
+  tests:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+
+      # BinX from its source, until it has releases to install.
+      - uses: actions/checkout@v7
+        with:
+          repository: binx-lang/compiler
+          path: .compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo build --release --manifest-path .compiler/Cargo.toml
+      - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
+
+      - run: ./test.sh
+        env:
+          SEEDS: ${{ github.event_name == 'schedule' && '150' || '20' }}

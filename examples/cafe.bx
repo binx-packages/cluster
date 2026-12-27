@@ -1,0 +1,61 @@
+/*
+  cafe.bx: three servers of a Montreal café that share their stock.
+
+  Three terminals, all with the same key:
+
+    export CLUSTER_KEY=$(openssl rand -hex 32)     (once, then copy it)
+    CLUSTER_ME=127.0.0.1:7401 binx run examples/cafe.bx
+    CLUSTER_ME=127.0.0.1:7402 binx run examples/cafe.bx
+    CLUSTER_ME=127.0.0.1:7403 binx run examples/cafe.bx
+
+  Each one sells a latte now and then. Stop one with Ctrl+C: the two others
+  go on, and one of them takes over the daily report. Start it again, and it
+  catches up.
+*/
+
+import cluster
+import time
+
+let SERVERS = ["127.0.0.1:7401", "127.0.0.1:7402", "127.0.0.1:7403"]
+
+// On one server at a time, whichever it is.
+fn report(stock: cluster.SharedMap[String, Int]) -> ! {
+  while true {
+    print("report: {stock.get("latte") ?? 0} lattes left")
+    time.sleep(3_000)
+  }
+}
+
+// One less, and never below zero, however many servers sell at once.
+fn sell(stock: cluster.SharedMap[String, Int]) -> Int! {
+  stock.change("latte", fn(n) => one_less(n ?? 0))
+}
+
+fn one_less(n: Int) -> Int! {
+  if n == 0 {
+    return Conflict("no lattes left")
+  }
+  n - 1
+}
+
+fn main() -> ! {
+  let team = cluster.join("cafe", SERVERS)
+  while not team.ready(5_000) {
+    print("waiting for the others")
+  }
+  let stock: cluster.SharedMap[String, Int] = team.map("stock")
+  if stock.add("latte", 100) {
+    print("{team.me} opened the café with 100 lattes")
+  }
+  team.lead("report", fn() => report(stock))
+
+  while true {
+    let left = sell(stock) catch e {
+      print("{team.me}: {e.message}")
+      time.sleep(1_000)
+      continue
+    }
+    print("{team.me} sold one, {left} left")
+    time.sleep(700)
+  }
+}
