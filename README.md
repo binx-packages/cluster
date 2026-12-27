@@ -265,7 +265,7 @@ A server's folder has a random name inside. A server that comes back with an emp
 
 ## Tests
 
-`./test.sh` runs every line, then 40 random histories: servers crash, are cut off, lose their disks, join and leave, and in each of them no lock may have two holders and nothing that was answered may be lost. They run twice, once inside one test and once as whole programs on simulated machines with wrong clocks. A history that fails names its seed, and `binx test --seed 17 engine_test.bx` plays it again exactly.
+`./test.sh` runs every line, then 40 random histories: servers crash, are cut off, lose their disks, join and leave, and in each of them no lock may have two holders and nothing that was answered may be lost. They run twice, once inside one test and once as whole programs on simulated machines with wrong clocks and disks that stand still for up to 25 seconds. A history that fails names its seed, and `binx test --seed 17 engine_test.bx` plays it again exactly.
 
 ## License
 

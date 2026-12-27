@@ -1,7 +1,8 @@
 /*
   Three simulated machines, each running the whole program: a counter they
   all raise, a lock they all want, and a job one of them does. The seed
-  crashes them, cuts the network between them and sets their clocks wrong.
+  crashes them, cuts the network between them, sets their clocks wrong and
+  makes their disks stand still.
   In the middle of it a fourth one joins, and the second one is taken out:
 
     binx test --seeds 50 simulated/machines_test.bx
@@ -150,7 +151,7 @@ fn trouble(nodes: List[sim.Node]) {
     time.sleep(1_000 + chance(7_000))
     let a = nodes[chance(4)]
     let b = nodes[chance(4)]
-    let kind = chance(6)
+    let kind = chance(7)
     if kind == 0 {
       a.crash()
       time.sleep(chance(15_000))
@@ -161,6 +162,11 @@ fn trouble(nodes: List[sim.Node]) {
       a.skew(chance(20_000) - 10_000)
     } else if kind == 3 {
       sim.partition_one_way(a, b)
+    } else if kind == 4 {
+      // Its disk stands still, longer than a lock may last or shorter.
+      a.slow_disk(chance(25_000))
+      time.sleep(chance(15_000))
+      a.slow_disk(0)
     } else {
       for n in nodes {
         sim.partition(a, n)
@@ -232,6 +238,7 @@ fn test_whatever_happens_to_the_machines() -> ! {
   let _ = bad.wait()
   sim.heal_all()
   for n in nodes {
+    n.slow_disk(0)
     n.crash()
   }
   repaired.close()
