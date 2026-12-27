@@ -564,11 +564,17 @@ private fn keep[T](team: Team, lock: String, name: String, until: Int, work: fn(
     result.send(failed)
     return
   }
+  if time.now_ms() >= held.until {
+    team.inbox.send(engine.Unlock(lock, held.number))
+    let late: T! = Unavailable("no lock \"{name}\": this server stood still for too long after getting it")
+    result.send(late)
+    return
+  }
   let done: Channel[T!] = channel(1)
   let news = held.news
   let child = spawn labour(work, held.token, done)
   let watchers = [spawn tells(child, news, engine.Over), spawn tells(caller, news, engine.Gone), spawn tells(team.own, news, engine.Lost)]
-  let _ = news.receive()
+  until_told(news, held.until)
   child.stop()
   let end = child.wait()
   for w in watchers {
@@ -583,6 +589,25 @@ private fn keep[T](team: Team, lock: String, name: String, until: Int, work: fn(
         _ -> Unavailable("the work under \"{name}\" was stopped: this server lost the others, and one of them may have the lock by now")
       }
       result.send(why)
+    }
+  }
+}
+
+// Waits for the end of the work, or of the time it's allowed: this server's
+// engine moves that on while it hears from the others. When it doesn't, for
+// any reason (no network, a disk that stands still), the time runs out here.
+private fn until_told(news: Channel[engine.News], first: Int) {
+  var until = first
+  while true {
+    let left = until - time.now_ms()
+    match news.receive_within(left > 0 ? left : 0) {
+      Message(n) -> match n {
+        Sure(later) -> {
+          until = later
+        }
+        _ -> return
+      }
+      _ -> return
     }
   }
 }

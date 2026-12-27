@@ -26,8 +26,8 @@ type Try {
 // Session 7 on server 0, and 8 on server 1.
 fn two() -> Try {
   var t = Try()
-  t.say(7, 0, 0, state.Opened(0))
-  t.say(8, 0, 0, state.Opened(1))
+  t.say(7, 0, 0, state.Opened(0, 0))
+  t.say(8, 0, 0, state.Opened(1, 0))
   t
 }
 
@@ -125,16 +125,36 @@ fn test_a_request_after_its_goodbye() {
   assert_eq(t.s.holds("order-17", 7, 1), -1)
 }
 
+// The old program may still be running, cut off: its lock stays its own until
+// the leader ends the session.
 fn test_a_server_that_starts_again() {
   var t = two()
   t.say(7, 1, 1, state.Queued("nightly"))
-  t.say(9, 0, 0, state.Opened(0))
-  assert(not t.s.sessions.has(7))
-  assert(not t.s.locks.has("nightly"))
-  t.say(9, 0, 0, state.Opened(0))
-  assert_eq(t.s.sessions.len(), 2)
+  t.say(9, 0, 0, state.Opened(0, t.at))
+  t.say(9, 1, 1, state.Queued("nightly"))
+  assert(t.s.holds("nightly", 7, 1) > 0)
+  assert_eq(t.s.holds("nightly", 9, 1), 0)
+  t.say(7, 0, 0, state.Ended)
+  assert(t.s.holds("nightly", 9, 1) > 0)
   assert_eq(t.s.server_of(9), 0)
   assert_eq(t.s.server_of(7), -1)
+}
+
+// "I open a session" stuck in the network, and said again meanwhile.
+fn test_a_session_opens_once() {
+  var t = two()
+  t.say(7, 1, 1, state.Put("stock", "latte", b("5"), 0, 0))
+  t.say(7, 0, 0, state.Opened(0, 0)) // it's open: nothing of it is forgotten
+  t.say(7, 1, 1, state.Put("stock", "latte", b("6"), 0, 0))
+  assert_eq(t.value("stock", "latte"), "5")
+  t.say(7, 0, 0, state.Ended)
+  t.say(7, 0, 0, state.Opened(0, 0))
+  assert(not t.s.sessions.has(7))
+  // Another server isn't held back by this one's, nor by its place's last.
+  t.say(9, 0, 0, state.Opened(0, 5))
+  t.say(7, 0, 0, state.Opened(0, 6))
+  assert(t.s.sessions.has(9) and not t.s.sessions.has(7))
+  assert_eq(t.s.sessions.len(), 2)
 }
 
 fn team(disks: List[String]) -> List[state.Member] {
@@ -159,8 +179,8 @@ fn test_the_folders() {
 fn test_servers_come_and_go() {
   var t = Try()
   t.say(0, 0, 0, state.Formed(team(["a", "b"])))
-  t.say(7, 0, 0, state.Opened(0))
-  t.say(8, 0, 0, state.Opened(1))
+  t.say(7, 0, 0, state.Opened(0, 0))
+  t.say(8, 0, 0, state.Opened(1, 0))
   t.say(8, 1, 1, state.Queued("till"))
   t.say(7, 1, 1, state.Added("10.0.0.3:7400"))
   assert(t.s.answer.ok)
@@ -202,7 +222,7 @@ fn test_servers_come_and_go() {
 
 fn test_all_or_none() {
   var t = Try()
-  t.say(7, 0, 0, state.Opened(0))
+  t.say(7, 0, 0, state.Opened(0, 0))
   t.say(7, 1, 1, state.Put("stock", "latte", b("5"), 0, 0))
   t.say(7, 2, 2, state.Several([state.Same("stock", "latte", b("5")), state.Missing("orders", "17"), state.Put("stock", "latte", b("4"), 0, 0), state.Put("orders", "17", b("Ana"), 0, 0)]))
   assert(t.s.answer.ok)
@@ -241,7 +261,7 @@ fn one_change() -> state.Change {
   let key = "k{math.random_int(1, 4)}"
   let was = math.random_int(0, 2) == 0 ? math.random_int(1, 60) : 0
   match math.random_int(1, 15) {
-    1 -> state.Opened(math.random_int(0, 2))
+    1 -> state.Opened(math.random_int(0, 2), math.random_int(0, 60))
     2 -> state.Ended
     3 -> state.Removed(map, key, was)
     4 -> state.Queued("l{math.random_int(1, 2)}")
@@ -260,6 +280,7 @@ fn equal(a: state.State, c: state.State) {
   assert_eq(c.applied, a.applied)
   assert_eq(c.maps, a.maps)
   assert_eq(c.locks, a.locks)
+  assert_eq(c.turned, a.turned)
   assert_eq(c.sessions, a.sessions)
   assert_eq(c.servers, a.servers)
 }

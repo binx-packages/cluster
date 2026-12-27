@@ -113,7 +113,7 @@ team.lock("order-17", fn() => charge(17))
 
 Waits for the lock, runs the work, and gives the lock back, whatever happens. It fails when the lock isn't free in time (10 seconds; `team.within(500).lock(...)` for another limit).
 
-When a server stands still or is cut off for too long, its work is **stopped** before another server gets the lock. One thing nobody can stop is a request that is already on its way to another system. For that, `lock_with` gives a token that is bigger each time the lock changes hands, so the other system can refuse an older one:
+When a server stands still, is cut off, or waits for its disk for too long, its work is **stopped** before another server gets the lock. One thing nobody can stop is a request that is already on its way to another system. For that, `lock_with` gives a token that is bigger each time the lock changes hands, so the other system can refuse an older one:
 
 ```
 let receipt = team.lock_with("order-17", fn(token) => charge_once(17, token))

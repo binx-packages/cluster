@@ -352,6 +352,31 @@ fn test_too_few_servers_say_so() -> ! {
   assert_eq(seen(found, "ana"), "no answer from the team in time: 1 of its 3 servers are there, and it needs 2")
 }
 
+type Said {
+  lost: Bool
+  until: Int
+}
+
+// All that a lock's holder heard since the last time.
+fn said(news: Channel[engine.News], before: Int) -> Said {
+  var s = Said(false, before)
+  while true {
+    match news.receive_within(0) {
+      Message(n) -> match n {
+        Sure(until) -> {
+          s.until = until
+        }
+        _ -> {
+          s.lost = true
+        }
+      }
+      _ -> {
+        return s
+      }
+    }
+  }
+}
+
 fn test_a_lock_moves_only_after_its_holder_gave_it_up() -> ! {
   var w = world(3)
   w = w.run(4_000)
@@ -361,7 +386,7 @@ fn test_a_lock_moves_only_after_its_holder_gave_it_up() -> ! {
   let second: Channel[engine.Held!] = channel(1)
   w.lock(a, "order-17", first)
   w = w.run(600)
-  let mine = first.receive_within(0).value() ?? engine.Held(0, 0, channel(1))
+  let mine = first.receive_within(0).value() ?? engine.Held(0, 0, channel(1), 0)
   assert(mine.token > 0)
   w.lock(b, "order-17", second)
   w = w.run(600)
@@ -370,23 +395,30 @@ fn test_a_lock_moves_only_after_its_holder_gave_it_up() -> ! {
   // Its server is cut off: it hears that the lock is lost before anyone
   // else gets it.
   w.cut[a] = true
+  var until = mine.until
   var lost = -1
   var given = -1
   var next = 0
+  var end = 0
   for i in 0..400 {
     w = w.run(STEP)
-    if lost < 0 and (mine.news.receive_within(0).value() ?? engine.Over) == engine.Lost {
+    let heard = said(mine.news, until)
+    until = heard.until
+    if lost < 0 and heard.lost {
       lost = i
     }
     if given < 0 {
       next = token(second)
       if next > 0 {
         given = i
+        end = w.now
       }
     }
   }
   assert(lost >= 0 and given > lost, "lost at {lost}, given at {given}")
   assert(next > mine.token)
+  // Whoever keeps the lock knew that moment by itself, long before.
+  assert(until > mine.until and until < end, "until {until}, given at {end}")
 }
 
 // ================================================================ what goes wrong
@@ -559,6 +591,20 @@ fn test_no_promise_to_a_session_that_is_being_ended() -> ! {
   e.leases()
   e.question(0, 901, session)
   assert_eq(e.questions.len(), 0)
+}
+
+fn test_no_promise_to_a_server_on_its_way_out() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  var e = w.servers[w.leader()]
+  let place = w.other()
+  let session = w.servers[place].session
+  e.questions = []
+  e.question(place, 900, session)
+  assert_eq(e.questions.len(), 1)
+  e.state.servers[place].leaving = true
+  e.question(place, 901, session)
+  assert_eq(e.questions.len(), 1)
 }
 
 // The leader's answer counts up to entry 9, and this server is at 5: its
@@ -793,16 +839,19 @@ fn test_the_lock_of_a_server_that_is_taken_out() -> ! {
   let second: Channel[engine.Held!] = channel(1)
   w.lock(a, "till", first)
   w = w.run(600)
-  let mine = first.receive_within(0).value() ?? engine.Held(0, 0, channel(1))
+  let mine = first.receive_within(0).value() ?? engine.Held(0, 0, channel(1), 0)
   assert(mine.token > 0)
   w.lock(b, "till", second)
   w.cut[a] = true
   w.tell(b, engine.Change(state.Leaving(address(a)), w.now + 3_000, channel(1)))
+  var until = mine.until
   var lost = -1
   var given = -1
   for i in 0..400 {
     w = w.run(STEP)
-    if lost < 0 and (mine.news.receive_within(0).value() ?? engine.Over) == engine.Lost {
+    let heard = said(mine.news, until)
+    until = heard.until
+    if lost < 0 and heard.lost {
       lost = i
     }
     if given < 0 and token(second) > 0 {
@@ -899,6 +948,24 @@ fn test_all_restart_but_one() -> ! {
   w = w.run(6_000)
   assert(w.leader() >= 0)
   assert(has(w, 0, "ana"))
+}
+
+// Two that don't know each other call back to say so. Not at once each time:
+// they'd do nothing else, for ever.
+fn test_a_stranger_is_told_once_in_a_while() -> ! {
+  var w = world(1)
+  w = w.run(1_000)
+  var e = w.servers[0]
+  let stranger = link.Other("10.0.0.9:7400", "disk".to_bytes(), "list".to_bytes(), true)
+  for _ in 0..50 {
+    e.greet(engine.Meeting(stranger, channel(1)))
+  }
+  w.called()
+  assert_eq(w.lines.len(), 1)
+  e.now += 10 * e.setup.tick
+  e.greet(engine.Meeting(stranger, channel(1)))
+  w.called()
+  assert_eq(w.lines.len(), 2)
 }
 
 fn test_two_lists() -> ! {
@@ -1023,7 +1090,7 @@ type Locks {
     self.asked = left
     var still: List[Holder] = []
     for h in self.holders {
-      if (h.news.receive_within(0).value() ?? engine.Over) != engine.Lost {
+      if not said(h.news, 0).lost {
         still.push(h)
       }
     }

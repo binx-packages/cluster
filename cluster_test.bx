@@ -476,6 +476,70 @@ fn faster(counts: cluster.SharedMap[String, Int], n: Int?) -> Int! {
   n ?? 0
 }
 
+// An engine that gives a lock for `ms`, moves that on once, and then hears
+// and says nothing more: its disk stands still.
+fn gives(inbox: Channel[engine.Event], ms: Int, back: Channel[Int]) {
+  for e in inbox {
+    match e {
+      Lock(_, _, answer) -> {
+        let news: Channel[engine.News] = channel()
+        news.send(engine.Sure(time.now_ms() + ms))
+        answer.send(engine.Held(7, 1, news, time.now_ms() + ms / 2))
+      }
+      Unlock(_, number) -> back.send(number)
+      _ -> {}
+    }
+  }
+}
+
+// How many came since the last time.
+fn waiting(done: Channel[Int]) -> Int {
+  var n = 0
+  while true {
+    match done.receive_within(0) {
+      Message(_) -> {
+        n += 1
+      }
+      _ -> {
+        return n
+      }
+    }
+  }
+}
+
+fn test_a_lock_ends_by_itself_when_the_disk_stands_still() -> ! {
+  let inbox: Channel[engine.Event] = channel()
+  let back: Channel[Int] = channel()
+  let done: Channel[Int] = channel()
+  let own = spawn gives(inbox, 400, back)
+  let team = cluster.Team("shop", "10.0.0.1:7400", inbox, own, own, 100, 10, cluster.report)
+  let start = time.now_ms()
+  let why = failed(fn() => team.lock("till", fn() => forever(0, done)))
+  let took = time.now_ms() - start
+  assert_eq(why, "the work under \"till\" was stopped: this server lost the others, and one of them may have the lock by now")
+  assert(took >= 390, "{took} ms")
+  assert_eq(back.receive_within(1_000).value() ?? 0, 7)
+  assert(waiting(done) > 0)
+  time.sleep(60)
+  assert_eq(waiting(done), 0) // it's really over
+  inbox.close()
+  let _ = own.wait()
+}
+
+// The answer was on its way for longer than the lock is certain.
+fn test_a_lock_that_comes_too_late() -> ! {
+  let inbox: Channel[engine.Event] = channel()
+  let back: Channel[Int] = channel()
+  let done: Channel[Int] = channel()
+  let own = spawn gives(inbox, -100, back)
+  let team = cluster.Team("shop", "10.0.0.1:7400", inbox, own, own, 100, 10, cluster.report)
+  assert_eq(failed(fn() => team.lock("till", fn() => forever(0, done))), "no lock \"till\": this server stood still for too long after getting it")
+  assert_eq(back.receive_within(1_000).value() ?? 0, 7)
+  assert_eq(waiting(done), 0)
+  inbox.close()
+  let _ = own.wait()
+}
+
 // An engine that stands still.
 fn test_no_answer_at_all() -> ! {
   let own = spawn time.sleep(60_000)

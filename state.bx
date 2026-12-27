@@ -17,8 +17,8 @@ import wire
 let MOST = 60 // servers in one team
 
 enum Change {
-  // A server started, on this folder. Its earlier session is over.
-  Opened(server: Int)
+  // A server starts a session, having seen every change up to `seen`.
+  Opened(server: Int, seen: Int)
   // The leader hasn't heard from it for a whole lease.
   Ended
   // `was`: 0 whatever is there, 1 only if nothing is, else the revision
@@ -93,6 +93,7 @@ type State {
   maps: Map[String, Map[String, Item]] = {}
   locks: Map[String, List[Place]] = {}
   sessions: Map[Int, Session] = {}
+  turned: Map[Int, Int] = {} // by place: the last change that opened a session for it, or freed it
   servers: List[Member] = [] // empty: they haven't all met yet
   arranged: Int = 0 // the entry that last changed them (or a snapshot after it)
 
@@ -121,8 +122,8 @@ type State {
     self.session = c.session
     self.number = c.number
     match c.change {
-      Opened(server) -> {
-        self.open(c.session, server)
+      Opened(server, seen) -> {
+        self.open(c.session, server, seen)
         return
       }
       Ended -> {
@@ -148,6 +149,7 @@ type State {
       Gone(server) -> {
         if server < self.servers.len() and self.servers[server].leaving {
           self.servers[server] = Member("", "".to_bytes())
+          self.turned[server] = self.applied
           self.arranged = self.applied
           self.renewed = server
           for id in self.sessions.keys() {
@@ -328,15 +330,19 @@ type State {
 
   // ================================================================ servers
 
-  var fn open(self, session: Int, server: Int) {
-    if self.sessions.has(session) {
-      return // said twice
+  /*
+    A message may be stuck in the network for minutes: a session that ended
+    would live again, and its changes count twice. So nothing is opened by
+    who hasn't seen the last one that was, for the same place.
+
+    The server's earlier session goes on until its lease is over. Its program
+    may still be running, cut off: a machine that was replaced by another.
+  */
+  var fn open(self, session: Int, server: Int, seen: Int) {
+    if seen < (self.turned[server] ?? 0) {
+      return // late, or said twice
     }
-    for other in self.sessions.keys() {
-      if self.server_of(other) == server {
-        self.end(other)
-      }
-    }
+    self.turned[server] = self.applied
     self.sessions[session] = Session(server)
   }
 
@@ -457,6 +463,11 @@ type State {
         none -> {}
       }
     }
+    w.int(self.turned.len())
+    for server in self.turned.keys() {
+      w.int(server)
+      w.int(self.turned[server] ?? 0)
+    }
     write_members(w, self.servers).done()
   }
 }
@@ -521,6 +532,13 @@ fn restored(data: Bytes) -> State {
     }
     s.sessions[id] = one
   }
+  r.int()
+  for _ in 0..r.n {
+    r.int()
+    let server = r.n
+    r.int()
+    s.turned[server] = r.n
+  }
   s.servers = read_members(r).all
   s.arranged = s.applied
   s
@@ -573,9 +591,10 @@ fn write(c: Command) -> Bytes {
 private fn write_change(to: wire.Writer, change: Change) -> wire.Writer {
   var w = to
   match change {
-    Opened(server) -> {
+    Opened(server, seen) -> {
       w.int(1)
       w.int(server)
+      w.int(seen)
     }
     Ended -> w.int(2)
     Put(map, key, value, was, ttl) -> {
@@ -672,7 +691,9 @@ private fn read_change(from: wire.Reader) -> Read? {
   var change = Ended
   if kind == 1 {
     r.int()
-    change = Opened(r.n)
+    let server = r.n
+    r.int()
+    change = Opened(server, r.n)
   } else if kind == 3 {
     r.bytes()
     let map = r.text()

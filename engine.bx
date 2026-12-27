@@ -39,14 +39,18 @@ type Held {
   number: Int
   token: Int
   news: Channel[News] // `Lost`: the lock can't be trusted any more
+  until: Int // on this server's clock: nor from then on, unless a `Sure` moves it
 }
 
 // What ends the work under a lock: it's done, whoever asked for it was
-// stopped, or the lock may go to another server.
+// stopped, or the lock may go to another server. And what lets it go on: the
+// lock is certain until a later moment. Its holder keeps the time itself,
+// since the engine may be standing still, waiting for a slow disk.
 enum News {
   Over
   Gone
   Lost
+  Sure(until: Int)
 }
 
 type Server {
@@ -180,6 +184,7 @@ type Engine {
   questions: List[Question] = []
   heard: Map[Int, Int] = {} // each session, and when it was last heard
   ending: Map[Int, Bool] = {} // sessions that are being ended: no promises to them
+  turned_away: Map[String, Int] = {} // who isn't in the team, and when it was last told so
   leaving: Map[String, Int] = {} // servers on their way out, and since when they get no promises
   expiries: List[Expiry] = []
 
@@ -454,9 +459,8 @@ type Engine {
       self.leases()
       self.expire()
     }
-    // A lock is given up a while before it's certain that others get it, and
-    // at once on the way out.
-    if self.now >= self.sure - self.setup.lease / 4 or self.me < self.members.len() and self.members[self.me].leaving {
+    // On the way out, a lock is given up at once.
+    if self.now >= self.safe() or self.me < self.members.len() and self.members[self.me].leaving {
       for n in self.waiting.keys() {
         self.lose(n)
       }
@@ -628,11 +632,16 @@ type Engine {
       none -> {
         if not yes {
           self.say("{who.address} isn't in the team \"{self.setup.team}\": `team.add(\"{who.address}\")` lets it in")
-          // It may have been away when it was taken out.
-          let connect = self.connect
-          let mail = connect(who.address)
-          mail.send(self.about(who.address))
-          mail.close()
+          // It may have been away when it was taken out. Not each time: this
+          // server may be as unknown to it, and it calls back to say so.
+          let last = self.turned_away[who.address] ?? self.now - 10 * self.setup.tick
+          if self.now - last >= 10 * self.setup.tick {
+            self.turned_away[who.address] = self.now
+            let connect = self.connect
+            let mail = connect(who.address)
+            mail.send(self.about(who.address))
+            mail.close()
+          }
         }
       }
     }
@@ -700,7 +709,7 @@ type Engine {
     if not self.state.sessions.has(self.session) {
       if self.opened < again and self.stopping.len() == 0 {
         self.opened = self.now
-        self.forward(self.command(0, state.Opened(self.me)))
+        self.forward(self.command(0, state.Opened(self.me, self.state.applied)))
       }
       return
     }
@@ -756,10 +765,15 @@ type Engine {
   }
 
   var fn question(self, who: Int, id: Int, session: Int) {
-    if self.raft.role == agree.Leader and not self.ending.has(session) {
+    if self.raft.role == agree.Leader and not self.ending.has(session) and not self.on_its_way_out(session) {
       self.heard[session] = self.now
       self.questions.push(Question(who, id, session, self.raft.round + 1))
     }
+  }
+
+  fn on_its_way_out(self, session: Int) -> Bool {
+    let place = self.state.server_of(session)
+    place >= 0 and place < self.state.servers.len() and self.state.servers[place].leaving
   }
 
   // More than half answered since the question came: nobody else led then.
@@ -806,6 +820,7 @@ type Engine {
   }
 
   var fn believe(self) {
+    let before = self.sure
     var left: List[Promise] = []
     for p in self.promises {
       if p.index > self.state.applied {
@@ -815,6 +830,18 @@ type Engine {
       }
     }
     self.promises = left
+    if self.sure > before {
+      for w in self.waiting.values() {
+        if w.held {
+          w.news.send(Sure(self.safe()))
+        }
+      }
+    }
+  }
+
+  // A lock is given up a while before it's certain that others get it.
+  fn safe(self) -> Int {
+    self.sure - self.setup.lease / 4
   }
 
   var fn look(self) {
@@ -1108,7 +1135,7 @@ type Engine {
   // ================================================================ locks
 
   var fn locks(self) {
-    if self.now >= self.sure - self.setup.lease / 4 {
+    if self.now >= self.safe() {
       return
     }
     for n in self.waiting.keys() {
@@ -1119,7 +1146,7 @@ type Engine {
             var v = w
             v.held = true
             self.waiting[n] = v
-            w.answer.send(Held(n, token, w.news))
+            w.answer.send(Held(n, token, w.news, self.safe()))
           }
         }
         none -> {}
@@ -1303,7 +1330,12 @@ fn run(server: Engine, inbox: Channel[Event]) {
     var n = 0
     while true {
       match event {
-        some(x) -> e.take(x)
+        some(x) -> {
+          // Not earlier than whatever `x` tells: a lease counted from a
+          // moment before the question for it would end too soon.
+          e.now = time.now_ms()
+          e.take(x)
+        }
         none -> {
           break
         }
