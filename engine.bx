@@ -71,7 +71,7 @@ enum Event {
   Look(map: String, key: String, all: Bool, latest: Bool, until: Int, answer: Channel[Map[String, state.Item]!])
   Lock(name: String, until: Int, answer: Channel[Held!])
   Unlock(name: String, number: Int)
-  Watch(map: String, id: Int, to: Channel[state.Event])
+  Watch(map: String, id: Int, to: Channel[state.Event], all: Bool)
   Unwatch(id: Int)
   Ask(answer: Channel[Status])
   Stop(done: Channel[Bool])
@@ -259,7 +259,7 @@ type Engine {
         self.waiting[self.number] = Waiting(name, until, answer, channel())
       }
       Unlock(name, number) -> self.unlock(name, number)
-      Watch(map, id, to) -> self.watchers.push(Watcher(map, id, to))
+      Watch(map, id, to, all) -> self.watch(map, id, to, all)
       Unwatch(id) -> self.unwatch(id)
       Ask(answer) -> answer.send(self.status())
       Stop(done) -> self.stop(done)
@@ -296,6 +296,16 @@ type Engine {
     self.pending.remove(number)
     // However long it takes: the line must move on.
     self.ask(Pending(state.Left(name, number), 9_000_000_000_000_000, channel(1)))
+  }
+
+  // `all`: what's in the map already comes first.
+  var fn watch(self, map: String, id: Int, to: Channel[state.Event], all: Bool) {
+    if all {
+      for e in differences(map, state.State(), self.state) {
+        to.send(e)
+      }
+    }
+    self.watchers.push(Watcher(map, id, to))
   }
 
   var fn unwatch(self, id: Int) {
@@ -400,7 +410,11 @@ type Engine {
     }
     if place < 0 {
       // It may only be behind, and not know yet that this one came.
-      self.gone = self.gone or self.formed() and applied > self.state.applied
+      if not self.formed() {
+        self.say("this server isn't in the team \"{self.setup.team}\" yet: `team.add(\"{self.setup.own}\")` on one of the others lets it in")
+      } else if applied > self.state.applied {
+        self.gone = true
+      }
       return
     }
     let new = self.store.blank() and self.raft.term == 0 and self.raft.log.len() == 0
@@ -588,7 +602,10 @@ type Engine {
   fn welcome(self, who: link.Other) -> Bool {
     let at = self.place_of(who.address)
     if self.formed() {
-      return at >= 0 and self.members[at].disk == who.disk
+      if at < 0 {
+        return not who.called // only called to be told so: see `greet`
+      }
+      return self.members[at].disk == who.disk
     }
     at < 0 or not self.same_list(who) or self.store.disk_of(at) == who.disk
   }
@@ -611,6 +628,11 @@ type Engine {
       none -> {
         if not yes {
           self.say("{who.address} isn't in the team \"{self.setup.team}\": `team.add(\"{who.address}\")` lets it in")
+          // It may have been away when it was taken out.
+          let connect = self.connect
+          let mail = connect(who.address)
+          mail.send(self.about(who.address))
+          mail.close()
         }
       }
     }
@@ -848,6 +870,7 @@ type Engine {
   var fn team(self) {
     if self.state.arranged != self.arranged {
       self.arranged = self.state.arranged
+      self.gone = false
       self.arrange(self.state.servers)
     }
   }

@@ -25,6 +25,11 @@ enum Change {
   // it must still have, plus 2. `ttl`: ms until it goes by itself, 0 never.
   Put(map: String, key: String, value: Bytes, was: Int, ttl: Int)
   Removed(map: String, key: String, was: Int)
+  // All of these together, or none: puts and removals, and what must be
+  // true before the first of them.
+  Several(changes: List[Change])
+  Same(map: String, key: String, value: Bytes)
+  Missing(map: String, key: String)
   // In line for a lock, and out of it again (or no longer holding it).
   Queued(lock: String)
   Left(lock: String, number: Int)
@@ -178,6 +183,7 @@ type State {
     match c.change {
       Put(map, key, value, was, ttl) -> self.put(map, key, was, Item(value, self.applied, ttl))
       Removed(map, key, was) -> self.remove(map, key, was)
+      Several(changes) -> self.several(changes)
       Queued(lock) -> self.queue(lock, Place(c.session, c.number))
       Left(lock, number) -> self.leave(lock, c.session, number)
       Added(address) -> self.add(address)
@@ -243,6 +249,30 @@ type State {
     }
     if m.len() > 0 {
       self.maps[map] = m
+    }
+  }
+
+  var fn several(self, changes: List[Change]) {
+    for c in changes {
+      let ok = match c {
+        Same(map, key, value) -> match self.item(map, key) {
+          some(i) -> i.value == value
+          none -> false
+        }
+        Missing(map, key) -> self.allowed(map, key, 1)
+        _ -> true
+      }
+      if not ok {
+        self.answer = Answer(false)
+        return
+      }
+    }
+    for c in changes {
+      match c {
+        Put(map, key, value, _, ttl) -> self.put(map, key, 0, Item(value, self.applied, ttl))
+        Removed(map, key, _) -> self.remove(map, key, 0)
+        _ -> {}
+      }
     }
   }
 
@@ -537,7 +567,12 @@ fn write(c: Command) -> Bytes {
   w.int(c.session)
   w.int(c.number)
   w.int(c.low)
-  match c.change {
+  write_change(w, c.change).done()
+}
+
+private fn write_change(to: wire.Writer, change: Change) -> wire.Writer {
+  var w = to
+  match change {
     Opened(server) -> {
       w.int(1)
       w.int(server)
@@ -587,8 +622,26 @@ fn write(c: Command) -> Bytes {
       w.int(11)
       w.int(server)
     }
+    Several(changes) -> {
+      w.int(12)
+      w.int(changes.len())
+      for one in changes {
+        w = write_change(w, one)
+      }
+    }
+    Same(map, key, value) -> {
+      w.int(13)
+      w.text(map)
+      w.text(key)
+      w.bytes(value)
+    }
+    Missing(map, key) -> {
+      w.int(14)
+      w.text(map)
+      w.text(key)
+    }
   }
-  w.done()
+  w
 }
 
 // none: not a command.
@@ -600,6 +653,20 @@ fn read(data: Bytes) -> Command? {
   let number = r.n
   r.int()
   let low = r.n
+  match read_change(r) {
+    some(c) -> c.rest.whole() ? Command(session, number, low, c.change) : none
+    none -> none
+  }
+}
+
+private type Read {
+  change: Change
+  rest: wire.Reader
+}
+
+// none: not a change, or cut short.
+private fn read_change(from: wire.Reader) -> Read? {
+  var r = from
   r.int()
   let kind = r.n
   var change = Ended
@@ -650,11 +717,35 @@ fn read(data: Bytes) -> Command? {
   } else if kind == 11 {
     r.int()
     change = Gone(r.n)
+  } else if kind == 12 {
+    r.int()
+    var all: List[Change] = []
+    for _ in 0..r.n {
+      match read_change(r) {
+        some(one) -> {
+          all.push(one.change)
+          r = one.rest
+        }
+        none -> {
+          return none
+        }
+      }
+    }
+    change = Several(all)
+  } else if kind == 13 {
+    r.bytes()
+    let map = r.text()
+    r.bytes()
+    let key = r.text()
+    r.bytes()
+    change = Same(map, key, r.b)
+  } else if kind == 14 {
+    r.bytes()
+    let map = r.text()
+    r.bytes()
+    change = Missing(map, r.text())
   } else if kind != 2 {
     return none
   }
-  if not r.whole() {
-    return none
-  }
-  Command(session, number, low, change)
+  r.bad ? none : Read(change, r)
 }

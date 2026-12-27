@@ -157,6 +157,30 @@ fn test_a_server_comes_and_one_goes() -> ! {
   team.leave()
 }
 
+fn test_changes_that_happen_together() -> ! {
+  let team = alone("together")
+  assert(team.ready(3_000))
+  let stock: cluster.SharedMap[String, Int] = team.map("stock")
+  let orders: cluster.SharedMap[Int, String] = team.map("orders")
+  stock.set("latte", 1)
+  assert(team.together([stock.if_is("latte", 1), orders.if_missing(17), stock.to_set("latte", 0), orders.to_set(17, "Ana")]))
+  assert(not team.together([stock.if_is("latte", 1), stock.to_set("latte", 0), orders.to_set(18, "Leo")]))
+  assert_eq(stock.get("latte") ?? -1, 0)
+  assert_eq(orders.get(17) ?? "", "Ana")
+  assert(not orders.has(18))
+
+  // Whoever follows starts with what's there.
+  let seen: Channel[String] = channel()
+  let p = stock.follow(fn(key, value) => seen.send("{key} {value ?? -1}"))
+  assert(team.together([stock.to_remove("latte"), stock.to_set("tea", 3)]))
+  for want in ["latte 0", "latte -1", "tea 3"] {
+    assert_eq(seen.receive_within(3_000).value() ?? "nothing", want)
+  }
+  p.stop()
+  let _ = p.wait()
+  team.leave()
+}
+
 fn failed(work: fn() -> !) -> String {
   work() catch e {
     return e.message

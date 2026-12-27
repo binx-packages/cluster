@@ -22,7 +22,7 @@ enum Told {
   Tried(node: Int)
   Raised(node: Int)
   Inside(token: Int, node: Int) // said again and again while it has the lock
-  Doing(token: Int, node: Int)
+  Doing(since: Int, node: Int) // one run of the job, again and again
 }
 
 fn servers() -> List[String] {
@@ -151,9 +151,9 @@ fn test_whatever_happens_to_the_machines() -> ! {
   var raised = 0
   var token = 0
   var given = 0
-  var worker = -1
+  var job = ""
+  var over: Map[String, Bool] = {}
   var worked = 0
-  var last = 0
   let end = time.now_ms() + 180_000
   while time.now_ms() < end {
     match told.receive_within(1_000) {
@@ -171,12 +171,15 @@ fn test_whatever_happens_to_the_machines() -> ! {
           }
           token = n
         }
-        Doing(_, who) -> {
-          let now = time.now_ms()
-          assert(who == worker or now - last > 100, "{NAMES[who]} does the job {now - last} ms after {NAMES[worker]}")
-          worker = who
+        Doing(since, who) -> {
+          // Once another run began, the last one is never heard again.
+          let run = "{NAMES[who]}, since {since}"
+          if run != job {
+            assert(not over.has(run), "two do the job: {run} and {job}")
+            over[job] = true
+            job = run
+          }
           worked += 1
-          last = now
         }
       }
       _ -> {}

@@ -412,6 +412,20 @@ type Team {
     }
   }
 
+  // Several changes, in any of the shared maps, that all happen or none do:
+  //
+  //   team.together([stock.if_is("latte", 5), stock.to_set("latte", 4), orders.to_set(17, "Ana")])
+  //
+  // false: one of the `if_...` isn't true, and nothing changed. They look at
+  // how things were before the first change.
+  fn together(self, steps: List[Step]) -> Bool! {
+    var all: List[state.Change] = []
+    for s in steps {
+      all.push(s.change)
+    }
+    self.ask(state.Several(all)).ok
+  }
+
   private fn counts(self, address: String) -> Bool {
     for s in self.status().servers {
       if s.address == address {
@@ -575,6 +589,12 @@ type Pair[K, V] {
   value: V
 }
 
+// One part of `team.together(...)`: a shared map's `to_set`, `to_remove`,
+// `if_is` and `if_missing` make them.
+type Step {
+  change: state.Change
+}
+
 type SharedMap[K, V] {
   team: Team
   name: String
@@ -665,12 +685,43 @@ type SharedMap[K, V] {
   // own; `stop()` ends it.
   @ignorable
   fn watch(self, work: fn(K, V?)) -> Process {
+    self.watch_from(work, false)
+  }
+
+  // The same, but first with everything that's there already: so `work` can
+  // keep a copy of its own, and misses nothing in between.
+  @ignorable
+  fn follow(self, work: fn(K, V?)) -> Process {
+    self.watch_from(work, true)
+  }
+
+  private fn watch_from(self, work: fn(K, V?), all: Bool) -> Process {
     let id = crypto.random_bytes(8).int64_be(0)
     let events: Channel[state.Event] = channel()
-    self.team.inbox.send(engine.Watch(self.name, id, events))
+    self.team.inbox.send(engine.Watch(self.name, id, events, all))
     let p = spawn watching(self, events, work)
     spawn unwatch(self.team, p, id)
     p
+  }
+
+  // ---------------------------------------------------------------- for `team.together`
+
+  fn to_set(self, key: K, value: V) -> Step {
+    Step(self.putting(key, value, 0, 0))
+  }
+
+  fn to_remove(self, key: K) -> Step {
+    Step(state.Removed(self.name, json.encode(key), 0))
+  }
+
+  // Only if this is its value now.
+  fn if_is(self, key: K, value: V) -> Step {
+    Step(state.Same(self.name, json.encode(key), json.encode(value).to_bytes()))
+  }
+
+  // Only if there's nothing there.
+  fn if_missing(self, key: K) -> Step {
+    Step(state.Missing(self.name, json.encode(key)))
   }
 
   // ---------------------------------------------------------------- inside
@@ -698,7 +749,11 @@ type SharedMap[K, V] {
   }
 
   private fn put(self, key: K, value: V, was: Int, ms: Int) -> state.Answer! {
-    self.team.ask(state.Put(self.name, json.encode(key), json.encode(value).to_bytes(), was, ms))
+    self.team.ask(self.putting(key, value, was, ms))
+  }
+
+  private fn putting(self, key: K, value: V, was: Int, ms: Int) -> state.Change {
+    state.Put(self.name, json.encode(key), json.encode(value).to_bytes(), was, ms)
   }
 }
 
