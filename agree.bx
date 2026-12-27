@@ -81,6 +81,7 @@ type Raft {
   round: Int = 0
   proposed: Int = 0 // where the last `propose` went; 0: this server doesn't lead
   out: List[Message] = []
+  first: List[Message] = [] // what `ahead` found
   changed: Int = 0 // the first entry that isn't on disk yet; 0: all are
 
   // Entries from `index` on have to go to the disk (again).
@@ -303,9 +304,7 @@ type Raft {
     // An empty entry of its own term: once it counts, so does all before it.
     self.log.push(Entry(self.term, "".to_bytes()))
     self.touched(self.last())
-    self.matched[self.me] = self.last()
     self.signs()
-    self.count()
   }
 
   // ================================================================ entries
@@ -319,8 +318,6 @@ type Raft {
     self.log.push(Entry(self.term, data))
     self.touched(self.last())
     self.proposed = self.last()
-    self.matched[self.me] = self.last()
-    self.count()
     for to in 0..self.size {
       if to != self.me and self.busy[to] == 0 {
         self.send_entries(to)
@@ -417,6 +414,35 @@ type Raft {
     if self.busy[who] == 0 and (self.next[who] <= self.last() or self.told[who] < self.commit) {
       self.send_entries(who)
     }
+  }
+
+  // Everything is on disk now: from here on a leader counts itself too.
+  var fn kept(self) {
+    self.changed = 0
+    if self.role == Leader and self.matched[self.me] < self.last() {
+      self.matched[self.me] = self.last()
+      self.count()
+    }
+  }
+
+  // A leader's entries may go to the others while its own disk is still
+  // writing them: they only count once enough disks have them, whichever
+  // those are. Moves such messages from `out` to `first`. `term` is the one
+  // on disk: a leader that isn't there yet has nothing to say.
+  var fn ahead(self, term: Int) {
+    self.first = []
+    if self.role != Leader or term != self.term {
+      return
+    }
+    var rest: List[Message] = []
+    for m in self.out {
+      if m.kind == Append or m.kind == Install {
+        self.first.push(m)
+      } else {
+        rest.push(m)
+      }
+    }
+    self.out = rest
   }
 
   // What more than half have, counts. Only entries of the leader's own term

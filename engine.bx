@@ -372,11 +372,16 @@ type Engine {
     self.begin()
     self.requests()
     self.wonder()
+    // The others' disks can write at the same time as this one.
+    self.raft.ahead(self.store.term)
+    for m in self.raft.first {
+      self.mails[m.to].send(tagged(0, wire.message(m)))
+    }
   }
 
   // ...and after.
   var fn after(self) {
-    self.raft.changed = 0
+    self.raft.kept()
     self.post()
     self.apply()
     self.lead()

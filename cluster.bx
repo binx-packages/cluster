@@ -171,7 +171,8 @@ type Settings {
     let l = link.Link(s.name, me, s.secret.to_bytes(), server.store.disk, s.patience, s.message)
     let inbox: Channel[engine.Event] = channel()
     let own = spawn engine.run(server, inbox, s.tell)
-    let team = Team(s.name, me, inbox, own, s.time_limit, s.pause, s.tell)
+    let end = spawn tidy(own, listener, mails)
+    let team = Team(s.name, me, inbox, own, end, s.time_limit, s.pause, s.tell)
     match listener {
       some(x) -> {
         spawn link.accept(l, x, fn(who, disk) => team.met(who, disk, true), fn(who, data) => team.heard(who, data), fn(who, why) => team.trouble(who, why))
@@ -183,7 +184,6 @@ type Settings {
       }
       none -> {}
     }
-    spawn tidy(own, listener, mails)
     team
   }
 
@@ -319,6 +319,7 @@ type Team {
   me: Int
   inbox: Channel[engine.Event]
   own: Process
+  end: Process // over once nothing of this server is left
   limit: Int
   pause: Int
   tell: fn(String)
@@ -364,7 +365,7 @@ type Team {
   fn leave(self) {
     let done: Channel[Bool] = channel(1)
     self.inbox.send(engine.Stop(done))
-    let _ = self.own.wait()
+    let _ = self.end.wait()
   }
 
   // ---------------------------------------------------------------- maps

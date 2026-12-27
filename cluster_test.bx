@@ -363,7 +363,7 @@ fn faster(counts: cluster.SharedMap[String, Int], n: Int?) -> Int! {
 // An engine that stands still.
 fn test_no_answer_at_all() -> ! {
   let own = spawn time.sleep(60_000)
-  let team = cluster.Team("shop", 0, channel(), own, 10, 10, cluster.report)
+  let team = cluster.Team("shop", 0, channel(), own, own, 10, 10, cluster.report)
   assert(not team.status().ready)
   let never: Channel[Int!] = channel()
   let _ = team.wait_for(never, time.now_ms() - 60_001) catch e {

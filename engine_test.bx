@@ -539,6 +539,24 @@ fn test_a_server_that_was_cut_off_too_long() -> ! {
   assert_eq(cut_off(60), "{UNSURE}, {UNSURE}")
 }
 
+// Its session is still there in the snapshot, with the answers.
+fn test_a_snapshot_has_the_answers() -> ! {
+  var w = world(1)
+  w = w.run(1_000)
+  w.put(0, "ana", "latte", channel(1))
+  w = w.run(200)
+  var e = w.servers[0]
+  let late: Channel[state.Answer!] = channel(1)
+  var number = 0
+  for n in (e.state.sessions[e.session] ?? state.Session(0)).done.keys() {
+    number = n
+  }
+  assert(number > 0)
+  e.pending[number] = engine.Pending(state.Ended, w.now + 1_000, late)
+  e.restore(e.state.snapshot())
+  assert_eq(answer(late), "ok")
+}
+
 // ================================================================ a disk that fails
 
 // It can't even write down whom it met.

@@ -41,12 +41,20 @@ type World {
     d.base_term = r.base_term
     d.snapshot = r.snapshot
     self.disks[i] = d
-    self.servers[i].changed = 0
+    var k = r
+    k.kept()
+    self.servers[i] = k
   }
 
   // Sometimes later: a busy server takes several messages before it keeps
   // and sends. A crash in between loses both.
   var fn collect(self, i: Int) {
+    var r = self.servers[i]
+    r.ahead(self.disks[i].term)
+    for m in r.first {
+      self.wire.push(m)
+    }
+    self.servers[i] = r
     if self.busy and math.random_int(1, 3) == 1 {
       return
     }
@@ -210,6 +218,7 @@ fn test_one_server_alone() {
     r.tick()
   }
   r.propose("latte".to_bytes())
+  r.kept()
   assert_eq(r.commit, 2)
   assert_eq(r.confirmed(), r.round)
   assert_eq(r.out.len(), 0)
@@ -251,6 +260,7 @@ fn test_an_older_term_counts_only_through_a_newer_one() {
   r.receive(agree.Message(kind: agree.WouldYouAnswer, from: 0, to: 2, term: 3, ok: true))
   r.receive(agree.Message(kind: agree.VoteAnswer, from: 0, to: 2, term: 3, ok: true))
   assert_eq(r.role, agree.Leader)
+  r.kept()
   assert(not r.settled(), "nothing of its own term counts yet")
   r.receive(agree.Message(kind: agree.AppendAnswer, from: 0, to: 2, term: 3, ok: true, index: 1))
   assert_eq(r.commit, 0)
@@ -286,6 +296,7 @@ fn test_a_leader_nobody_answers_stops_leading() {
   }
   assert_eq(r.role == agree.Leader, false)
   r.propose("too late".to_bytes())
+  r.kept()
   assert_eq(r.proposed, 0)
 }
 
@@ -362,6 +373,7 @@ fn leading() -> agree.Raft {
   r.receive(agree.Message(kind: agree.WouldYouAnswer, from: 1, to: 0, term: 1, ok: true))
   r.receive(agree.Message(kind: agree.VoteAnswer, from: 1, to: 0, term: 1, ok: true))
   assert(r.role == agree.Leader)
+  r.kept()
   for who in [1, 2] {
     // It knows nothing yet, says so, and gets the entry.
     r.receive(agree.Message(kind: agree.AppendAnswer, from: who, to: 0, term: 1, ok: true, index: 1, round: 1))
@@ -385,12 +397,14 @@ fn test_a_change_goes_out_at_once_and_once() {
   assert_eq(count_entries(r.out), [0, 0])
   r.out = []
   r.propose(b("latte"))
+  r.kept()
   assert_eq(count_entries(r.out), [1, 1])
   r.out = []
 
   // Not answered yet: signs of life don't send it again, until it takes
   // too long.
   r.propose(b("mocha"))
+  r.kept()
   r.signs()
   assert_eq(count_entries(r.out), [0, 0])
   r.heard = [true, true, true]
@@ -432,6 +446,7 @@ fn test_a_new_disk_starts_from_nothing() {
   r.renew(2)
   assert_eq(r.matched, [1, 1, 0])
   r.propose(b("latte"))
+  r.kept()
   assert_eq(r.commit, 1)
   r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: false, index: 0))
   r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: true, index: 2))
@@ -446,6 +461,7 @@ fn test_a_new_disk_starts_from_nothing() {
 fn test_the_slower_one_hears_what_counts() {
   var r = leading()
   r.propose(b("latte"))
+  r.kept()
   r.receive(agree.Message(kind: agree.AppendAnswer, from: 1, to: 0, term: 1, ok: true, index: 2))
   assert_eq(r.commit, 2)
   r.out = []
@@ -455,4 +471,24 @@ fn test_the_slower_one_hears_what_counts() {
   r.out = []
   r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: true, index: 2))
   assert_eq(r.out.len(), 0)
+}
+
+// Two other disks are enough: the leader's own may still be writing. Until
+// then it doesn't count itself.
+fn test_the_leaders_own_disk_is_one_of_them() {
+  var r = leading()
+  r.propose(b("latte"))
+  r.ahead(0) // its disk doesn't know yet that it leads
+  assert_eq(r.first.len(), 0)
+  r.out.push(agree.Message(kind: agree.VoteAnswer, from: 0, to: 1, term: 1))
+  r.ahead(1)
+  assert_eq(count_entries(r.first), [1, 1])
+  assert_eq(r.out.len(), 1)
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 1, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.commit, 1)
+  var other = r
+  other.kept()
+  assert_eq(other.commit, 2)
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.commit, 2)
 }
