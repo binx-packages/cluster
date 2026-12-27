@@ -1,0 +1,216 @@
+/*
+  Three simulated machines, each running the whole program: a counter they
+  all raise, a lock they all want, and a job one of them does. The seed
+  crashes them, cuts the network between them and sets their clocks wrong:
+
+    binx test --seeds 50 simulated/machines_test.bx
+
+  Only under a seed: ../test.sh runs it that way.
+*/
+
+import cluster
+import crypto
+import fs
+import process
+import sim
+import time
+
+let KEY = "0123456789abcdef0123456789abcdef"
+let NAMES = ["shop-1", "shop-2", "shop-3"]
+
+enum Told {
+  Tried(node: Int)
+  Raised(node: Int)
+  Inside(token: Int, node: Int) // said again and again while it has the lock
+  Doing(token: Int, node: Int)
+}
+
+fn servers() -> List[String] {
+  var all: List[String] = []
+  for n in NAMES {
+    all.push("{n}:7400")
+  }
+  all
+}
+
+fn joined(i: Int, base: String) -> cluster.Team! {
+  cluster.team("shop", servers()).me(servers()[i]).key(KEY).folder("{base}/{i}").timeout(6_000).snapshot_after(40).join()
+}
+
+// One machine's program.
+fn shop(i: Int, base: String, told: Channel[Told], repaired: Channel[Bool], answers: Channel[Int!]) {
+  let over = match repaired.receive_within(0) {
+    Closed -> true
+    _ -> false
+  }
+  if over {
+    answers.send(count(i, base))
+    return
+  }
+  work(i, base, told) catch e {
+    print("{NAMES[i]}: {e.message}")
+  }
+}
+
+fn work(i: Int, base: String, told: Channel[Told]) -> ! {
+  let team = joined(i, base)
+  let counts: cluster.SharedMap[String, Int] = team.map("counts")
+  team.lead("invoices", fn() => invoices(i, team, told))
+  spawn locks(i, team, told)
+  while true {
+    told.send(Tried(i))
+    let ok = raise(counts) catch _ {
+      false
+    }
+    if ok {
+      told.send(Raised(i))
+    }
+    time.sleep(50)
+  }
+}
+
+fn raise(counts: cluster.SharedMap[String, Int]) -> Bool! {
+  let _ = counts.change("sold", fn(n) => (n ?? 0) + 1)
+  true
+}
+
+fn locks(i: Int, team: cluster.Team, told: Channel[Told]) {
+  while true {
+    let _ = team.lock_with("till", fn(token) => inside(i, token, told)) catch _ {
+      false
+    }
+    time.sleep(30)
+  }
+}
+
+fn inside(i: Int, token: Int, told: Channel[Told]) -> Bool! {
+  for _ in 0..20 {
+    told.send(Inside(token, i))
+    time.sleep(10)
+  }
+  true
+}
+
+// `lead` holds a lock too, so its job never runs twice.
+fn invoices(i: Int, team: cluster.Team, told: Channel[Told]) -> ! {
+  let _ = team
+  let since = time.now_ms()
+  while true {
+    told.send(Doing(since, i))
+    time.sleep(100)
+  }
+}
+
+fn chance(n: Int) -> Int {
+  crypto.random_bytes(4).uint32_be(0) % n
+}
+
+// Something every few seconds, sometimes two things at once.
+fn trouble(nodes: List[sim.Node]) {
+  while true {
+    time.sleep(1_000 + chance(7_000))
+    let a = nodes[chance(3)]
+    let b = nodes[chance(3)]
+    let kind = chance(6)
+    if kind == 0 {
+      a.crash()
+      time.sleep(chance(15_000))
+      a.restart()
+    } else if kind == 1 {
+      a.restart()
+    } else if kind == 2 {
+      a.skew(chance(20_000) - 10_000)
+    } else if kind == 3 {
+      sim.partition_one_way(a, b)
+    } else {
+      for n in nodes {
+        sim.partition(a, n)
+      }
+    }
+    if chance(3) > 0 {
+      time.sleep(chance(15_000))
+      sim.heal_all()
+    }
+  }
+}
+
+fn test_whatever_happens_to_the_machines() -> ! {
+  let base = "{fs.temp_dir()}/shop"
+  let told: Channel[Told] = channel()
+  let repaired: Channel[Bool] = channel()
+  let answers: Channel[Int!] = channel()
+  var nodes: List[sim.Node] = []
+  for i in 0..3 {
+    nodes.push(sim.node(NAMES[i], fn() { shop(i, base, told, repaired, answers) }))
+  }
+
+  let bad = spawn trouble(nodes)
+
+  // Three minutes of trouble.
+  var tried = 0
+  var raised = 0
+  var token = 0
+  var given = 0
+  var worker = -1
+  var worked = 0
+  var last = 0
+  let end = time.now_ms() + 180_000
+  while time.now_ms() < end {
+    match told.receive_within(1_000) {
+      Message(t) -> match t {
+        Tried(_) -> {
+          tried += 1
+        }
+        Raised(_) -> {
+          raised += 1
+        }
+        Inside(n, who) -> {
+          assert(n >= token, "{NAMES[who]} still works under token {n}, after {token} was given")
+          if n > token {
+            given += 1
+          }
+          token = n
+        }
+        Doing(_, who) -> {
+          let now = time.now_ms()
+          assert(who == worker or now - last > 100, "{NAMES[who]} does the job {now - last} ms after {NAMES[worker]}")
+          worker = who
+          worked += 1
+          last = now
+        }
+      }
+      _ -> {}
+    }
+  }
+  assert(raised > 20 and given > 5 and worked > 20, "only {raised} raised, {given} locks, {worked} times the job")
+
+  // Everything is repaired: they agree, and nothing that was answered is lost.
+  bad.stop()
+  let _ = bad.wait()
+  sim.heal_all()
+  for i in 0..3 {
+    nodes[i].crash()
+  }
+  repaired.close()
+  for i in 0..3 {
+    nodes[i].restart()
+  }
+  var all: List[Int] = []
+  for _ in 0..3 {
+    match answers.receive_within(60_000) {
+      Message(n) -> all.push(n?)
+      _ -> assert(false, "a server never answered")
+    }
+  }
+  assert(all[0] == all[1] and all[1] == all[2], "{all[0]}, {all[1]}, {all[2]}")
+  assert(all[0] >= raised and all[0] <= tried, "{raised} were raised of {tried} tried, but there are {all[0]}")
+}
+
+fn count(i: Int, base: String) -> Int! {
+  let team = joined(i, base)
+  let counts: cluster.SharedMap[String, Int] = team.within(40_000).map("counts")
+  let n = counts.get("sold") ?? 0
+  // The others need this one until they have their answer too.
+  time.sleep(20_000)
+  n
+}

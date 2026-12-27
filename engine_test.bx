@@ -537,7 +537,7 @@ fn mayhem(turns: Int) -> ! {
   for t in 0..turns {
     if bad < 0 and chance(12) == 0 {
       bad = chance(3)
-      until = t + 5 + chance(60)
+      until = t + 5 + chance(150)
       if chance(2) == 0 {
         s.w.cut[bad] = true
       } else {
@@ -579,7 +579,8 @@ fn mayhem(turns: Int) -> ! {
       }
     }
     for h in s.locks.holders {
-      if chance(4) == 0 {
+      // One that is cut off keeps working, and must be told.
+      if chance(s.w.cut[h.server] ? 200 : 6) == 0 {
         s.locks.holders = without(s.locks.holders, h.server)
         s.w.tell(h.server, engine.Unlock("order-17", h.number))
       }
@@ -612,5 +613,5 @@ fn without(all: List[Holder], server: Int) -> List[Holder] {
 }
 
 fn test_whatever_happens() -> ! {
-  mayhem(150)
+  mayhem(250)
 }
