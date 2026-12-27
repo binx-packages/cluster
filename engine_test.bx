@@ -3,8 +3,10 @@
   moves: links are cut, servers crash, stand still and lose their disks.
 */
 
+import agree
 import engine
 import fs
+import link
 import process
 import state
 import time
@@ -12,22 +14,41 @@ import crypto
 
 let STEP = 20 // ms between two turns
 
+// One server's way to another.
+type Line {
+  from: Int
+  to: Int
+  mail: Channel[Bytes]
+  linked: Bool = false
+}
+
 type World {
   now: Int
+  first: Int // so many servers start the team
   folders: List[String]
   servers: List[engine.Engine]
-  mails: List[List[Channel[Bytes]]]
+  calls: Channel[Line] // new ones
+  said: Channel[String]
+  lines: List[Line]
   up: List[Bool]
   cut: List[Bool] // nobody hears it, and it hears nobody
-  linked: List[List[Bool]]
   ticks: List[Int]
+  ok: Bool = false
+
+  // The list a server is started with: those of the first day, and itself.
+  fn list(self, i: Int) -> List[String] {
+    var names: List[String] = []
+    for k in 0..self.first {
+      names.push(address(k))
+    }
+    if i >= self.first {
+      names.push(address(i))
+    }
+    names
+  }
 
   fn setup(self, i: Int) -> engine.Setup {
-    var names: List[String] = []
-    for k in 0..self.folders.len() {
-      names.push("10.0.0.{k + 1}:7400")
-    }
-    var s = engine.Setup(team: "shop", me: i, servers: names, key: "key".to_bytes(), folder: self.folders[i])
+    var s = engine.Setup(team: "shop", own: address(i), servers: self.list(i), folder: self.folders[i])
     s.tick = 100
     s.lease = 2_000
     s.keep = 30
@@ -36,11 +57,28 @@ type World {
 
   fn started(self, i: Int) -> World! {
     var w = self
-    let e = engine.start(w.setup(i), w.mails[i])
-    w.servers[i] = e
-    w.servers[i].now = w.now
+    var others: List[Line] = []
+    for l in w.lines {
+      if l.from != i {
+        others.push(l)
+      }
+    }
+    w.lines = others
+    w.servers[i] = begin(w, i)
     w.up[i] = true
     w.ticks[i] = w.now
+    w
+  }
+
+  // A computer that wasn't there before, with the program running.
+  fn another(self) -> World! {
+    var w = self
+    let i = w.folders.len()
+    w.folders.push(folder(i))
+    w.cut.push(false)
+    w.up.push(true)
+    w.ticks.push(w.now)
+    w.servers.push(begin(w, i))
     w
   }
 
@@ -66,23 +104,38 @@ type World {
   fn turn(self, me: Int) -> World! {
     var w = self
     w.servers[me].now = w.now
-    for other in 0..w.servers.len() {
-      if other != me {
-        w.link(other, me)
-        while true {
-          match w.mails[other][me].receive_within(0) {
-            Message(data) -> {
-              if w.linked[other][me] {
-                w.tell(me, engine.Heard(other, data))
-              }
+    w.called()
+    var lines: List[Line] = []
+    for one in w.lines {
+      if one.to != me {
+        lines.push(one)
+        continue
+      }
+      var l = one
+      w.link(l)
+      l.linked = w.ok
+      var open = true
+      while true {
+        match l.mail.receive_within(0) {
+          Message(data) -> {
+            if l.linked {
+              w.tell(me, engine.Heard(address(l.from), data))
             }
-            _ -> {
-              break
-            }
+          }
+          Closed -> {
+            open = false
+            break
+          }
+          _ -> {
+            break
           }
         }
       }
+      if open {
+        lines.push(l)
+      }
     }
+    w.lines = lines
     var e = w.servers[me]
     if w.now - w.ticks[me] >= 100 {
       w.ticks[me] = w.now
@@ -104,28 +157,43 @@ type World {
     self.servers[i] = e
   }
 
-  // `from` calls `to`: each looks at the other's folder first, and what was
-  // sent before is lost.
-  var fn link(self, from: Int, to: Int) {
-    if not self.talks(from, to) {
-      self.linked[from][to] = false
-    } else if not self.linked[from][to] {
-      let a: Channel[Bool!] = channel(1)
-      let b: Channel[Bool!] = channel(1)
-      self.tell(from, engine.Met(to, self.servers[to].store.disk, false, a))
-      if self.servers[from].welcome(engine.Meeting(to, self.servers[to].store.disk, false, a)) {
-        self.tell(to, engine.Met(from, self.servers[from].store.disk, true, b))
-        self.linked[from][to] = self.servers[to].welcome(engine.Meeting(from, self.servers[from].store.disk, true, b))
+  var fn called(self) {
+    while true {
+      match self.calls.receive_within(0) {
+        Message(l) -> self.lines.push(l)
+        _ -> {
+          break
+        }
       }
-    } else {
-      self.tell(to, engine.Heard(from, "".to_bytes()))
+    }
+  }
+
+  fn other_side(self, i: Int, called: Bool) -> link.Other {
+    link.Other(address(i), self.servers[i].store.disk, engine.list_sum(self.list(i)), called)
+  }
+
+  // One calls the other: each looks at the other's folder first, and what
+  // was sent before is lost. `ok` says whether they're connected.
+  var fn link(self, l: Line) {
+    let talks = self.talks(l.from, l.to)
+    self.ok = talks and l.linked
+    if self.ok {
+      self.tell(l.to, engine.Heard(address(l.from), "".to_bytes()))
+    } else if talks {
+      let to = self.other_side(l.to, false)
+      let from = self.other_side(l.from, true)
+      self.tell(l.from, engine.Met(to, channel(1)))
+      if self.servers[l.from].welcome(to) {
+        self.tell(l.to, engine.Met(from, channel(1)))
+        self.ok = self.servers[l.to].welcome(from)
+      }
     }
   }
 
   fn leader(self) -> Int {
     var found = -1
     for i in 0..self.servers.len() {
-      if self.up[i] and not self.cut[i] and self.servers[i].status().ready and self.servers[i].status().servers[i].leads {
+      if self.up[i] and not self.cut[i] and self.servers[i].status().ready and self.servers[i].raft.role == agree.Leader {
         found = i
       }
     }
@@ -150,25 +218,40 @@ type World {
   }
 }
 
-fn world(n: Int) -> World! {
+fn address(i: Int) -> String {
+  "10.0.0.{i + 1}:7400"
+}
+
+fn folder(i: Int) -> String! {
   let base = fs.temp_dir()
-  var w = World(now: 1_000_000, folders: [], servers: [], mails: [], up: [], cut: [], linked: [], ticks: [])
-  for i in 0..n {
-    w.folders.push("{base}/{crypto.random_bytes(6).hex()}-{i}")
-    var out: List[Channel[Bytes]] = []
-    for _ in 0..n {
-      out.push(channel())
+  "{base}/{crypto.random_bytes(6).hex()}-{i}"
+}
+
+fn begin(w: World, i: Int) -> engine.Engine! {
+  let calls = w.calls
+  let said = w.said
+  var e = engine.start(w.setup(i), fn(to) => calling(calls, i, to), fn(what) => said.send("{i}: {what}"))
+  e.now = w.now
+  e
+}
+
+fn calling(calls: Channel[Line], from: Int, to: String) -> Channel[Bytes] {
+  let mail: Channel[Bytes] = channel()
+  var place = -1
+  for i in 0..9 {
+    if address(i) == to {
+      place = i
     }
-    w.mails.push(out)
-    w.linked.push(List.filled(n, false))
-    w.up.push(false)
-    w.cut.push(false)
-    w.ticks.push(0)
   }
-  for i in 0..n {
-    w.servers.push(engine.start(w.setup(i), w.mails[i]))
-    w.servers[i].now = w.now
-    w.up[i] = true
+  calls.send(Line(from, place, mail))
+  mail
+}
+
+fn world(n: Int) -> World! {
+  var w = World(now: 1_000_000, first: n, folders: [], servers: [], calls: channel(), said: channel(), lines: [], up: [], cut: [], ticks: [])
+  for _ in 0..n {
+    w = w.another()
+    w.ticks[w.ticks.len() - 1] = 0
   }
   w
 }
@@ -374,13 +457,13 @@ fn test_a_lost_disk() -> ! {
   w = w.run(200)
   fs.remove_all(w.folders[who])
   w = w.started(who)
-  assert(w.servers[who].state.disks.len() == 0)
+  assert(w.servers[who].state.servers.len() == 0)
   // Nobody took it in yet, so its vote is worth nothing.
   w = w.run(200)
-  assert(not w.servers[who].raft.voter and w.servers[who].state.disks.len() == 0)
+  assert(not w.servers[who].raft.voter and w.servers[who].state.servers.len() == 0)
   w = w.run(8_000)
   assert_eq(w.servers[who].state.maps, w.servers[me].state.maps)
-  assert_eq(w.servers[who].state.disks[who], w.servers[who].store.disk)
+  assert_eq(w.servers[who].state.servers[who].disk, w.servers[who].store.disk)
   assert(w.servers[who].raft.voter)
 
   // It counts again: with the third one away, changes still happen.
@@ -398,7 +481,7 @@ fn test_the_message_counts_who_is_there() -> ! {
   for i in 2..5 {
     w.up[i] = false
   }
-  w.tell(0, engine.Trouble(4, "no route"))
+  w.tell(0, engine.Trouble(address(4), "no route"))
   w = w.run(6_000)
   let done: Channel[state.Answer!] = channel(1)
   w.put(0, "ana", "latte", done)
@@ -511,7 +594,7 @@ fn cut_off(changes: Int) -> String! {
   let sent: Channel[state.Answer!] = channel(1)
   let later: Channel[state.Answer!] = channel(1)
   let lock: Channel[engine.Held!] = channel(1)
-  w.tell(away, engine.Trouble(me, "no route"))
+  w.tell(away, engine.Trouble(address(me), "no route"))
   // Sent just before the cut, and asked after it.
   w.tell(away, engine.Change(state.Put("carts", "sent", "x".to_bytes(), 0, 0), w.now + 60_000, sent))
   w = w.run(STEP)
@@ -567,8 +650,8 @@ fn test_the_disk_fails_at_the_first_meeting() -> ! {
   let inbox: Channel[engine.Event] = channel()
   let met: Channel[Bool!] = channel(1)
   let done: Channel[Bool] = channel(1)
-  inbox.send(engine.Met(1, "disk".to_bytes(), true, met))
-  let p = spawn engine.run(e, inbox, quiet)
+  inbox.send(engine.Met(w.other_side(1, true), met))
+  let p = spawn engine.run(e, inbox)
   assert(not (met.receive_within(5_000).value() ?? true))
   inbox.send(engine.Stop(done))
   let _ = p.wait()
@@ -580,7 +663,6 @@ fn test_the_disk_fails() -> ! {
   e.now = time.now_ms()
   e.store.file.close()
   let inbox: Channel[engine.Event] = channel()
-  let said: Channel[String] = channel()
   let met: Channel[Bool!] = channel(1)
   let a: Channel[state.Answer!] = channel(1)
   let b: Channel[Map[String, state.Item]!] = channel(1)
@@ -597,11 +679,11 @@ fn test_the_disk_fails() -> ! {
   e.take(engine.Lock("a", e.now + 60_000, c))
   e.sure = e.now + 60_000
   e.waiting[77] = engine.Waiting("b", e.now, channel(1), news, true)
-  let p = spawn engine.run(e, inbox, fn(what) => said.send(what))
-  let what = said.receive_within(5_000).value() ?? "nothing"
-  assert(what.starts_with("this server left the team \"shop\", its disk failed: "), what)
+  let p = spawn engine.run(e, inbox)
+  let what = w.said.receive_within(5_000).value() ?? "nothing"
+  assert(what.starts_with("0: this server left the team \"shop\", its disk failed: "), what)
   // ...and others ask later.
-  inbox.send(engine.Met(0, "disk".to_bytes(), true, met))
+  inbox.send(engine.Met(w.other_side(0, true), met))
   inbox.send(engine.Change(state.Ended, 0, d))
   inbox.send(engine.Look("carts", "", true, true, 0, f))
   inbox.send(engine.Lock("a", 0, g))
@@ -794,5 +876,3 @@ fn without(all: List[Holder], server: Int) -> List[Holder] {
 fn test_whatever_happens() -> ! {
   mayhem(250)
 }
-
-fn quiet(_what: String) {}

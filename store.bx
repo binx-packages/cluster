@@ -97,6 +97,11 @@ type Store {
     s.sync()
   }
 
+  // The folder of the server at that place when they first met.
+  fn disk_of(self, who: Int) -> Bytes {
+    who < self.peers.len() ? self.peers[who] : "".to_bytes()
+  }
+
   // Nothing happened here yet.
   fn blank(self) -> Bool {
     self.term == 0 and self.voted == -1 and self.base == 0 and self.log.len() == 0

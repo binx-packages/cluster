@@ -18,6 +18,7 @@
 
 import agree
 import crypto
+import link
 import state
 import store
 import time
@@ -25,9 +26,8 @@ import wire
 
 type Setup {
   team: String
-  me: Int
-  servers: List[String]
-  key: Bytes
+  own: String // this server's address
+  servers: List[String] // the list it was started with
   folder: String
   tick: Int = 100 // ms; a leader that is silent for 10 to 20 of them is replaced
   patience: Int = 3_000 // ms without hearing from a server before it counts as gone
@@ -54,6 +54,7 @@ type Server {
   address: String
   reached: Bool
   leads: Bool
+  counts: Bool = true // false: it's new, and still getting everything
 }
 
 type Status {
@@ -62,10 +63,9 @@ type Status {
 }
 
 enum Event {
-  // `called`: it connected to this server (and so it knows this one's folder).
-  Met(who: Int, disk: Bytes, called: Bool, answer: Channel[Bool!])
-  Heard(who: Int, data: Bytes)
-  Trouble(who: Int, why: String)
+  Met(who: link.Other, answer: Channel[Bool!])
+  Heard(from: String, data: Bytes)
+  Trouble(who: String, why: String)
   Change(change: state.Change, until: Int, answer: Channel[state.Answer!])
   // One key of a map, or all when `all`. `latest`: what counts right now,
   // not just what this server knows already.
@@ -106,9 +106,7 @@ private type Waiting {
 }
 
 private type Meeting {
-  who: Int
-  disk: Bytes
-  called: Bool
+  who: link.Other
   answer: Channel[Bool!]
 }
 
@@ -134,6 +132,16 @@ private type Watcher {
   to: Channel[state.Event]
 }
 
+// Another server.
+private type Peer {
+  mail: Channel[Bytes]
+  strange: Bytes // the new folder it came back with
+  good: Bool = false // it's really that server: its messages count
+  known: Bool = false // it wrote down this server's folder
+  last: Int = -1 // when it was last heard
+  why: String = "" // there's no connection
+}
+
 private type Expiry {
   map: String
   key: String
@@ -145,7 +153,9 @@ type Engine {
   setup: Setup
   raft: agree.Raft
   store: store.Store
-  mails: List[Channel[Bytes]]
+  connect: fn(String) -> Channel[Bytes] // starts sending to a server
+  report: fn(String) // trouble someone should know about
+  me: Int // its place in the team
   now: Int
   session: Int
   state: state.State = state.State()
@@ -167,30 +177,78 @@ type Engine {
 
   // Leading.
   led: Int = -1 // the last term this server led
-  formed: Int = -1 // when it told the team its folders
+  asked_at: Int = -1 // when it last proposed something about the servers
   questions: List[Question] = []
   heard: Map[Int, Int] = {} // each session, and when it was last heard
   ending: Map[Int, Bool] = {} // sessions that are being ended: no promises to them
   expiries: List[Expiry] = []
 
   // The others.
-  known: List[Bool] = [] // they have this server's folder written down
-  strange: List[Bytes] = [] // the folder of one that came back with another
-  last: List[Int] = []
-  why: List[String] = []
+  book: List[String] = [] // everyone's address, by place
+  members: List[state.Member] = [] // the newest this server knows; empty: they haven't all met yet
+  arranged: Int = 0 // the change they're from
+  joining: Bool = false // the team was there before this server
+  gone: Bool = false // the others say that it was taken out
+  peers: Map[String, Peer] = {}
+  said: Map[String, Bool] = {} // trouble that was told already
   stopping: List[Channel[Bool]] = []
   stop_at: Int = 0
 
-  fn size(self) -> Int {
-    self.setup.servers.len()
+  // Have the servers all met? Then the team is what the list of changes
+  // says, not what the program's list does.
+  fn formed(self) -> Bool {
+    self.members.len() > 0
+  }
+
+  // The place of a server; -1: it isn't in the team.
+  fn place_of(self, address: String) -> Int {
+    self.book.find(address) ?? -1
+  }
+
+  // It was in the team, and isn't any more.
+  fn out(self) -> Bool {
+    self.gone or self.state.servers.len() > 0 and self.store.known and self.state.place_of(self.setup.own) < 0
+  }
+
+  // Who is in the team: connects to whoever is new in it.
+  var fn open(self, book: List[String]) {
+    self.book = book
+    let connect = self.connect
+    for a in book {
+      if a != "" and a != self.setup.own and not self.peers.has(a) {
+        self.peers[a] = Peer(connect(a), nothing())
+      }
+    }
+    for a in self.peers.keys() {
+      if not book.contains(a) {
+        match self.peers[a] {
+          some(p) -> {
+            p.mail.send(self.about(a)) // the last thing it hears
+            p.mail.close()
+          }
+          none -> {}
+        }
+        self.peers.remove(a)
+      }
+    }
+  }
+
+  // To the server at that place.
+  fn send(self, to: Int, data: Bytes) {
+    if to < self.book.len() {
+      match self.peers[self.book[to]] {
+        some(p) -> p.mail.send(data)
+        none -> {}
+      }
+    }
   }
 
   // ================================================================ what happens
 
   var fn take(self, e: Event) {
     match e {
-      Met(who, disk, called, answer) -> self.meetings.push(Meeting(who, disk, called, answer))
-      Heard(who, data) -> self.hear(who, data)
+      Met(who, answer) -> self.meetings.push(Meeting(who, answer))
+      Heard(from, data) -> self.hear(from, data)
       Trouble(who, why) -> self.trouble(who, why)
       Change(change, until, answer) -> self.ask(Pending(change, until, answer))
       Look(map, key, all, latest, until, answer) -> {
@@ -208,9 +266,23 @@ type Engine {
     }
   }
 
-  var fn trouble(self, who: Int, why: String) {
-    if who >= 0 {
-      self.why[who] = why
+  var fn trouble(self, who: String, why: String) {
+    match self.peers[who] {
+      some(p) -> {
+        var q = p
+        q.why = why
+        self.peers[who] = q
+      }
+      none -> {}
+    }
+  }
+
+  // Once is enough.
+  var fn say(self, what: String) {
+    if not self.said.has(what) {
+      self.said[what] = true
+      let report = self.report
+      report(what)
     }
   }
 
@@ -236,18 +308,35 @@ type Engine {
     self.watchers = left
   }
 
-  var fn hear(self, who: Int, data: Bytes) {
-    self.last[who] = self.now
-    self.why[who] = ""
+  var fn hear(self, from: String, data: Bytes) {
+    if data.len() > 0 and data.byte(0) == 4 {
+      self.learn(from, data)
+      return
+    }
+    match self.peers[from] {
+      some(p) -> {
+        if not p.good {
+          return
+        }
+        var q = p
+        q.last = self.now
+        q.why = ""
+        self.peers[from] = q
+      }
+      none -> {
+        return
+      }
+    }
     if data.len() == 0 {
       return
     }
+    let who = self.place_of(from)
     var r = wire.reader(data.slice(1, data.len()))
     match data.byte(0) {
       0 -> {
         match wire.read_message(r.data) {
           some(m) -> {
-            if m.from == who and m.to == self.setup.me {
+            if m.from == who and m.to == self.me {
               self.raft.receive(m)
             }
           }
@@ -270,10 +359,81 @@ type Engine {
     }
   }
 
+  // What a server tells as soon as it's connected: whether the team has
+  // formed, and then who is in it and which place the other one has.
+  fn about(self, address: String) -> Bytes {
+    var w = wire.Writer()
+    w.int(4)
+    w.bool(self.formed())
+    w.int(self.state.applied)
+    w.int(self.place_of(address) + 1)
+    w.int(self.raft.voters)
+    w.int(self.book.len())
+    for a in self.book {
+      w.text(a)
+    }
+    w.done()
+  }
+
+  // A server that is new in the team learns its place from the others.
+  var fn learn(self, from: String, data: Bytes) {
+    var r = wire.reader(data.slice(1, data.len()))
+    r.int()
+    let formed = r.n == 1
+    r.int()
+    let applied = r.n
+    r.int()
+    let place = r.n - 1
+    r.int()
+    let voters = r.n
+    var book: List[String] = []
+    r.int()
+    for _ in 0..r.n {
+      r.bytes()
+      if r.bad {
+        return
+      }
+      book.push(r.text())
+    }
+    if not formed {
+      return
+    }
+    if place < 0 {
+      // It may only be behind, and not know yet that this one came.
+      self.gone = self.gone or self.formed() and applied > self.state.applied
+      return
+    }
+    let new = self.store.blank() and self.raft.term == 0 and self.raft.log.len() == 0
+    if place != self.me and not new {
+      self.say("the folder \"{self.setup.folder}\" is from another time this server was in the team \"{self.setup.team}\": empty it, and start again")
+      return
+    }
+    if self.formed() {
+      return
+    }
+    if new {
+      self.me = place
+      self.raft = agree.started(agree.Raft(me: place, size: book.len(), chance: self.raft.chance, base_voters: voters))
+    }
+    self.joining = true
+    self.open(book)
+    match self.peers[from] {
+      some(p) -> {
+        var q = p
+        q.good = true
+        self.peers[from] = q
+      }
+      none -> {}
+    }
+  }
+
   // ================================================================ time
 
   var fn tick(self) {
     self.raft.tick()
+    if self.out() {
+      self.say("this server was taken out of the team \"{self.setup.team}\"")
+    }
     self.late()
     if self.raft.role == agree.Leader {
       self.leases()
@@ -292,7 +452,7 @@ type Engine {
     for n in self.pending.keys() {
       match self.pending[n] {
         some(p) -> {
-          if self.now >= p.until {
+          if self.now >= p.until or self.out() {
             self.pending.remove(n)
             let e: state.Answer! = Unavailable(self.no_answer(p.sent >= 0))
             p.answer.send(e)
@@ -303,7 +463,7 @@ type Engine {
     }
     var left: List[Looking] = []
     for l in self.looking {
-      if self.now >= l.until {
+      if self.now >= l.until or self.out() {
         let e: Map[String, state.Item]! = Unavailable(self.no_answer(false))
         l.answer.send(e)
       } else {
@@ -314,7 +474,7 @@ type Engine {
     for n in self.waiting.keys() {
       match self.waiting[n] {
         some(w) -> {
-          if not w.held and self.now >= w.until {
+          if not w.held and (self.now >= w.until or self.out()) {
             let why = self.state.holds(w.name, self.session, n) >= 0 ? "it's still taken" : self.no_answer(false)
             self.unlock(w.name, n)
             let e: Held! = Unavailable(why)
@@ -327,29 +487,42 @@ type Engine {
   }
 
   fn no_answer(self, maybe: Bool) -> String {
+    if self.out() {
+      return "this server was taken out of the team"
+    }
     var there = 1
+    var all = 1
     var why = ""
-    for i in 0..self.size() {
-      if i != self.setup.me {
-        if self.reaches(i) {
-          there += 1
-        } else if self.why[i] != "" {
-          why += "; {self.setup.servers[i]}: {self.why[i]}"
+    for a in self.peers.keys() {
+      all += 1
+      if self.reaches(a) {
+        there += 1
+      } else {
+        match self.peers[a] {
+          some(p) -> {
+            why += p.why == "" ? "" : "; {a}: {p.why}"
+          }
+          none -> {}
         }
       }
     }
     let end = maybe ? ". The change was sent, and may still happen" : ""
-    "no answer from the team in time: {there} of its {self.size()} servers are there, and it needs {self.raft.majority()}{why}{end}"
+    "no answer from the team in time: {there} of its {all} servers are there, and it needs {self.raft.majority()}{why}{end}"
   }
 
-  fn reaches(self, who: Int) -> Bool {
-    who == self.setup.me or self.last[who] >= 0 and self.now - self.last[who] <= self.setup.patience
+  fn reaches(self, address: String) -> Bool {
+    match self.peers[address] {
+      some(p) -> p.last >= 0 and self.now - p.last <= self.setup.patience
+      none -> address == self.setup.own
+    }
   }
 
   fn status(self) -> Status {
     var all: List[Server] = []
-    for i in 0..self.size() {
-      all.push(Server(self.setup.servers[i], self.reaches(i), self.raft.leader == i))
+    for i in 0..self.book.len() {
+      if self.book[i] != "" {
+        all.push(Server(self.book[i], self.reaches(self.book[i]), self.raft.leader == i, self.raft.votes_of(i)))
+      }
     }
     Status(all, self.raft.leader >= 0 and self.state.sessions.has(self.session))
   }
@@ -359,13 +532,7 @@ type Engine {
   // What follows from what was taken, before the disk has it...
   var fn before(self) {
     for m in self.meetings {
-      let yes = self.welcome(m)
-      m.answer.send(yes)
-      if not yes {
-        self.strange[m.who] = m.disk
-      } else if m.called {
-        self.known[m.who] = true
-      }
+      self.greet(m)
     }
     self.meetings = []
     self.raft.voter = self.may_vote()
@@ -375,7 +542,7 @@ type Engine {
     // The others' disks can write at the same time as this one.
     self.raft.ahead(self.store.term)
     for m in self.raft.first {
-      self.mails[m.to].send(tagged(0, wire.message(m)))
+      self.send(m.to, tagged(0, wire.message(m)))
     }
   }
 
@@ -394,36 +561,89 @@ type Engine {
 
   // ================================================================ the others' folders
 
-  // Writes down the folders seen for the first time.
+  // Writes down the folders seen for the first time, and whether this one's
+  // is known: both before anyone hears a yes.
   fn meet(self) -> store.Store! {
     var s = self.store
     for m in self.meetings {
-      let formed = self.state.disks.len() > 0
-      let new = s.peers[m.who].len() == 0 or formed and s.peers[m.who] != self.state.disks[m.who]
-      if new and (not formed or self.state.disks[m.who] == m.disk) {
-        s = s.met(m.who, m.disk)
+      let at = self.place_of(m.who.address)
+      if at >= 0 and s.disk_of(at) != m.who.disk {
+        let new = self.formed() ? self.members[at].disk == m.who.disk : s.disk_of(at).len() == 0 and self.same_list(m.who)
+        if new {
+          s = s.met(at, m.who.disk, m.who.address)
+        }
       }
     }
-    s
+    s.placed(self.me, s.known or self.all_know())
   }
 
-  fn welcome(self, m: Meeting) -> Bool {
-    self.store.peers[m.who] == m.disk
+  fn same_list(self, who: link.Other) -> Bool {
+    who.list == list_sum(self.setup.servers)
   }
 
-  // Before the team has formed, only once every other server wrote down
-  // this one's folder: were the disk replaced after its first vote, all of
-  // them would notice. Afterwards, only with the folder the team knows.
-  fn may_vote(self) -> Bool {
-    if self.state.disks.len() > 0 {
-      return self.state.disks[self.setup.me] == self.store.disk
+  // Is it who it should be? A server that isn't in the team yet listens to
+  // anyone with the key: they'll tell it its place.
+  fn welcome(self, who: link.Other) -> Bool {
+    let at = self.place_of(who.address)
+    if self.formed() {
+      return at >= 0 and self.members[at].disk == who.disk
     }
-    for i in 0..self.size() {
-      if i != self.setup.me and not self.known[i] {
+    at < 0 or not self.same_list(who) or self.store.disk_of(at) == who.disk
+  }
+
+  var fn greet(self, m: Meeting) {
+    let who = m.who
+    let yes = self.welcome(who)
+    match self.peers[who.address] {
+      some(p) -> {
+        var q = p
+        if yes {
+          q.good = self.formed() or self.same_list(who)
+          q.known = q.known or who.called and self.same_list(who)
+          q.why = q.good ? "" : "it was started with another list of servers"
+        } else {
+          q.strange = who.disk
+        }
+        self.peers[who.address] = q
+      }
+      none -> {
+        if not yes {
+          self.say("{who.address} isn't in the team \"{self.setup.team}\": `team.add(\"{who.address}\")` lets it in")
+        }
+      }
+    }
+    // It must hear who is in the team before anything else.
+    if yes and not who.called {
+      match self.peers[who.address] {
+        some(p) -> p.mail.send(self.about(who.address))
+        none -> {}
+      }
+    }
+    m.answer.send(yes)
+  }
+
+  // Has every other server written down this one's folder? From then on, a
+  // folder that takes its place would be noticed. Before the team has
+  // formed nobody may vote without that: a disk that was replaced after its
+  // first vote could vote twice. A server that came later is known once the
+  // team's list has its folder.
+  fn all_know(self) -> Bool {
+    if self.state.servers.len() > 0 or self.joining {
+      return self.state.servers.len() > 0 and self.may_vote()
+    }
+    for p in self.peers.values() {
+      if not p.known {
         return false
       }
     }
-    true
+    self.book == self.setup.servers
+  }
+
+  fn may_vote(self) -> Bool {
+    if self.state.servers.len() > 0 {
+      return self.me < self.state.servers.len() and self.state.servers[self.me].disk == self.store.disk
+    }
+    self.store.known
   }
 
   // ================================================================ requests
@@ -443,7 +663,7 @@ type Engine {
     if self.raft.role == agree.Leader {
       self.raft.propose(data)
     } else if self.raft.leader >= 0 {
-      self.mails[self.raft.leader].send(tagged(1, data))
+      self.send(self.raft.leader, tagged(1, data))
     }
   }
 
@@ -456,7 +676,7 @@ type Engine {
     if not self.state.sessions.has(self.session) {
       if self.opened < again and self.stopping.len() == 0 {
         self.opened = self.now
-        self.forward(self.command(0, state.Opened(self.setup.me)))
+        self.forward(self.command(0, state.Opened(self.me)))
       }
       return
     }
@@ -464,7 +684,7 @@ type Engine {
       match self.pending[n] {
         some(p) -> {
           // What this server put in its own list stays there while it leads.
-          let there = p.to == leader and (leader == self.setup.me ? p.term == self.raft.term : p.sent > again)
+          let there = p.to == leader and (leader == self.me ? p.term == self.raft.term : p.sent > again)
           if not there {
             var q = p
             q.sent = self.now
@@ -498,9 +718,9 @@ type Engine {
         self.asked[self.query] = self.now
         self.sure_asked = self.now
         if self.raft.role == agree.Leader {
-          self.question(self.setup.me, self.query, self.session)
+          self.question(self.me, self.query, self.session)
         } else {
-          self.mails[leader].send(numbers(2, self.query, self.session))
+          self.send(leader, numbers(2, self.query, self.session))
         }
       }
     }
@@ -532,10 +752,10 @@ type Engine {
     for q in self.questions {
       if q.round > round {
         left.push(q)
-      } else if q.who == self.setup.me {
+      } else if q.who == self.me {
         self.told(q.id, self.raft.commit)
       } else {
-        self.mails[q.who].send(numbers(3, q.id, self.raft.commit))
+        self.send(q.who, numbers(3, q.id, self.raft.commit))
       }
     }
     self.questions = left
@@ -601,7 +821,7 @@ type Engine {
   // To the others, now that the disk has it.
   var fn post(self) {
     for m in self.raft.out {
-      self.mails[m.to].send(tagged(0, wire.message(m)))
+      self.send(m.to, tagged(0, wire.message(m)))
     }
     self.raft.out = []
   }
@@ -616,16 +836,38 @@ type Engine {
       self.state.apply(at, self.raft.entry(at).data)
       self.applied()
     }
+    self.team()
     if was and not self.state.sessions.has(self.session) and self.stopping.len() == 0 {
       self.start_over()
     }
+  }
+
+  // Who is in the team now.
+  var fn team(self) {
+    if self.state.arranged != self.arranged {
+      self.arranged = self.state.arranged
+      self.arrange(self.state.servers)
+    }
+  }
+
+  var fn arrange(self, members: List[state.Member]) {
+    self.members = members
+    var book: List[String] = []
+    var listeners = 0
+    for i in 0..members.len() {
+      book.push(members[i].address)
+      if members[i].disk.len() > 0 {
+        listeners = listeners | 1 << i
+      }
+    }
+    self.open(book)
+    self.raft.listen(listeners)
   }
 
   // What entry `applied` means for this server.
   var fn applied(self) {
     if self.state.renewed >= 0 {
       self.raft.renew(self.state.renewed)
-      self.strange[self.state.renewed] = nothing()
     }
     if self.state.session == self.session and self.state.answer.revision != -1 {
       self.answer(self.state.number, self.state.answer)
@@ -729,7 +971,7 @@ type Engine {
     // The first turn: everyone gets a whole lease from here, since the last
     // leader may have heard from them a moment ago.
     self.led = self.raft.term
-    self.formed = -1
+    self.asked_at = -1
     self.questions = []
     self.heard = {}
     self.ending = {}
@@ -746,24 +988,51 @@ type Engine {
   }
 
   var fn lead(self) {
-    if self.raft.role != agree.Leader or not self.raft.settled() or self.formed >= 0 and self.now - self.formed < 10 * self.setup.tick {
+    if self.raft.role != agree.Leader or not self.raft.settled() or self.asked_at >= 0 and self.now - self.asked_at < 10 * self.setup.tick {
       return
     }
-    if self.state.disks.len() == 0 {
-      var disks = self.store.peers
-      disks[self.setup.me] = self.store.disk
-      self.formed = self.now
-      self.raft.propose(state.write(state.Command(0, 0, 0, state.Formed(disks))))
-      return
-    }
-    // A server whose disk was replaced is taken in again: more than half
-    // must agree, without counting what the old disk had said.
-    for i in 0..self.size() {
-      if self.strange[i].len() > 0 and self.strange[i] != self.state.disks[i] and not self.reaches(i) {
-        self.formed = self.now
-        self.raft.propose(state.write(state.Command(0, 0, 0, state.Replaced(i, self.strange[i]))))
+    if not self.formed() {
+      var all: List[state.Member] = []
+      for i in 0..self.book.len() {
+        all.push(state.Member(self.book[i], i == self.me ? self.store.disk : self.store.disk_of(i)))
       }
+      self.asked_at = self.now
+      self.raft.propose_team(state.write(state.Command(0, 0, 0, state.Formed(all))), self.raft.voters)
+      return
     }
+    for i in 0..self.state.servers.len() {
+      self.move(i, self.state.servers[i])
+    }
+  }
+
+  // The next step for one server, if there is one.
+  var fn move(self, i: Int, m: state.Member) {
+    if m.address == "" {
+      return
+    }
+    let counts = self.raft.votes_of(i)
+    if m.leaving {
+      // First it stops counting, then it's out.
+      if counts and self.raft.steady() {
+        self.raft.propose_team(nothing(), self.raft.voters ^ 1 << i)
+      } else if not counts and self.raft.steady() {
+        self.propose(state.Gone(i))
+      }
+      return
+    }
+    // A server whose disk was replaced, or that is new, is taken in: more
+    // than half must agree, without counting what the old disk had said.
+    let strange = (self.peers[m.address] ?? Peer(channel(), nothing())).strange
+    if strange.len() > 0 and strange != m.disk and not self.reaches(m.address) {
+      self.propose(state.Replaced(i, strange))
+    } else if not counts and m.disk.len() > 0 and self.raft.steady() and self.raft.matched[i] + self.raft.batch >= self.raft.commit and self.raft.matched[i] > 0 {
+      self.raft.propose_team(nothing(), self.raft.voters | 1 << i) // it has (nearly) everything
+    }
+  }
+
+  var fn propose(self, change: state.Change) {
+    self.asked_at = self.now
+    self.raft.propose(state.write(state.Command(0, 0, 0, change)))
   }
 
   // Sessions of servers that were silent for a whole lease end.
@@ -907,31 +1176,47 @@ private fn differences(map: String, old: state.State, new: state.State) -> List[
 
 // ================================================================ running
 
-// A server with what its folder holds, and `mails` to the others.
-fn start(s: Setup, mails: List[Channel[Bytes]]) -> Engine! {
-  let n = s.servers.len()
-  let kept = store.open(s.folder, "server {s.me + 1} of the team \"{s.team}\" ({s.servers.join(", ")})", n)
-  let blank = agree.Raft(me: s.me, size: n, chance: crypto.random_bytes(4).uint32_be(0) >> 1)
+// What every server of a new team must have the same of.
+fn list_sum(servers: List[String]) -> Bytes {
+  crypto.sha256(servers.join(",").to_bytes())
+}
+
+// A server with what its folder holds. `connect` starts sending to another
+// one what comes in the channel it gives.
+fn start(s: Setup, connect: fn(String) -> Channel[Bytes], tell: fn(String)) -> Engine! {
+  let kept = store.open(s.folder, "{s.own} of the team \"{s.team}\"")
+  let me = kept.me >= 0 ? kept.me : s.servers.find(s.own) ?? 0
+  let size = s.servers.len() > me ? s.servers.len() : me + 1
+  let blank = agree.Raft(me: me, size: size, base_voters: (1 << s.servers.len()) - 1, chance: crypto.random_bytes(4).uint32_be(0) >> 1)
   let raft = kept.raft(blank)
   var open = kept
   open.log = []
-  var e = Engine(setup: s, raft: raft, store: open, mails: mails, now: time.now_ms(), session: new_session())
-  e.known = List.filled(n, false)
-  e.strange = List.filled(n, nothing())
-  e.last = List.filled(n, -1)
-  e.why = List.filled(n, "")
+  var e = Engine(setup: s, raft: raft, store: open, connect: connect, report: tell, me: me, now: time.now_ms(), session: new_session())
   match raft.snapshot {
     some(data) -> {
       e.state = state.restored(data)
     }
     none -> {}
   }
+  // The newest list of servers it has heard of, whether or not it counts
+  // already: that's where to call.
+  e.arranged = e.state.arranged
+  var newest = e.state
+  for i in 0..raft.log.len() {
+    newest.apply(raft.base + i + 1, raft.log[i].data)
+  }
+  if newest.servers.len() > 0 {
+    e.arrange(newest.servers)
+  } else {
+    e.open(s.servers)
+  }
   e
 }
 
 // The server's life: until it's told to stop, or its disk fails.
-fn run(server: Engine, inbox: Channel[Event], tell: fn(String)) {
+fn run(server: Engine, inbox: Channel[Event]) {
   var e = server
+  let tell = e.report
   var next = e.now + e.setup.tick
   while true {
     let left = next - time.now_ms()
@@ -970,6 +1255,8 @@ fn run(server: Engine, inbox: Channel[Event], tell: fn(String)) {
     e.store = kept
     e.after()
     if e.stopped() {
+      e.raft.hand_over()
+      e.post()
       e.store.close() catch _ {}
       for done in e.stopping {
         done.send(true)
@@ -1003,7 +1290,7 @@ private fn broken(e: Engine, inbox: Channel[Event], why: Error) {
   }
   for event in inbox {
     match event {
-      Met(_, _, _, answer) -> answer.send(false)
+      Met(_, answer) -> answer.send(false)
       Change(_, _, answer) -> answer.send(no_answer)
       Look(_, _, _, _, _, answer) -> answer.send(no_items)
       Lock(_, _, answer) -> answer.send(no_lock)

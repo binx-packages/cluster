@@ -9,7 +9,7 @@ fn b(s: String) -> Bytes {
 }
 
 fn settings(me: Int) -> link.Link {
-  var l = link.Link(team: "shop", me: me, key: b("the key of these tests"), disk: b("disk {me}"))
+  var l = link.Link(team: "shop", me: "{me}", list: b("the list"), key: b("the key of these tests"), disk: b("disk {me}"))
   l.patience = 600
   l
 }
@@ -22,19 +22,27 @@ type Heard {
   listener: net.Listener
 }
 
-// Server `l.me`, listening on a free port.
+// A server that listens on a free port, which is also its address.
 fn hearing(l: link.Link, welcome: Bool) -> Heard! {
   let listener = net.listen(0) ?? net.Listener(-1, 0)
   let h = Heard(listener.port, channel(), channel(), channel(), listener)
   let got = h.got
   let met = h.met
   let trouble = h.trouble
-  spawn link.accept(l, listener, fn(who, disk) => meet(met, who, disk, welcome), fn(who, data) => note(got, "{who}: ", data), fn(who, why) => trouble.send("{who}: {why}"))
+  var own = l
+  own.me = "127.0.0.1:{h.port}"
+  spawn link.accept(own, listener, fn(who) => meet(met, who, welcome), fn(who, data) => note(got, "{who}: ", data), fn(who, why) => trouble.send("{who}: {why}"))
   h
 }
 
-fn meet(met: Channel[String], who: Int, disk: Bytes, welcome: Bool) -> Bool {
-  met.send("{who} {disk.to_string() ?? "?"}")
+// In what the tests say, whoever listens on this computer is "1".
+fn short(address: String) -> String {
+  address.starts_with("127.0.0.1:") ? "1" : address
+}
+
+fn meet(met: Channel[String], who: link.Other, welcome: Bool) -> Bool {
+  assert_eq(who.list, b("the list"))
+  met.send("{short(who.address)} {who.disk.to_string() ?? "?"}")
   welcome
 }
 
@@ -56,18 +64,18 @@ type Calling {
   trouble: Channel[String]
 }
 
-fn calling(l: link.Link, to: Int, address: String, welcome: Bool) -> Calling {
+fn calling(l: link.Link, address: String, welcome: Bool) -> Calling {
   let c = Calling(channel(), channel(), channel())
   let mail = c.mail
   let met = c.met
   let trouble = c.trouble
-  spawn link.send(l, to, address, mail, fn(who, disk) => meet(met, who, disk, welcome), fn(who, why) => trouble.send("{who}: {why}"))
+  spawn link.send(l, address, mail, fn(who) => meet(met, who, welcome), fn(who, why) => trouble.send("{short(who)}: {why}"))
   c
 }
 
 fn test_messages_arrive_in_order() -> ! {
   let h = hearing(settings(1), true)
-  let c = calling(settings(0), 1, "127.0.0.1:{h.port}", true)
+  let c = calling(settings(0), "127.0.0.1:{h.port}", true)
   assert_eq(next(c.met), "1 disk 1")
   assert_eq(next(h.met), "0 disk 0")
   for i in 0..200 {
@@ -87,20 +95,20 @@ fn test_messages_arrive_in_order() -> ! {
   c.mail.send(b("latte ".repeat(100_000)))
   assert_eq(next(h.got).len(), 600_003)
   c.mail.close()
-  assert_eq(next(h.trouble), "-1: the connection was closed")
+  assert_eq(next(h.trouble), ": the connection was closed")
   h.listener.close_listener()
 }
 
 fn test_who_isnt_welcome() -> ! {
   let h = hearing(settings(1), false)
-  let c = calling(settings(0), 1, "127.0.0.1:{h.port}", true)
-  assert_eq(next(h.trouble), "-1: it has another folder than before")
+  let c = calling(settings(0), "127.0.0.1:{h.port}", true)
+  assert_eq(next(h.trouble), ": it isn't taken in: it has another folder than before, or isn't in the team")
   c.mail.close()
   h.listener.close_listener()
 
   let other = hearing(settings(1), true)
-  let d = calling(settings(0), 1, "127.0.0.1:{other.port}", false)
-  assert_eq(next(d.trouble), "1: it has another folder than before")
+  let d = calling(settings(0), "127.0.0.1:{other.port}", false)
+  assert_eq(next(d.trouble), "1: it isn't taken in: it has another folder than before, or isn't in the team")
   d.mail.close()
   other.listener.close_listener()
 }
@@ -110,13 +118,15 @@ fn test_a_server_that_isnt_there_yet() -> ! {
   let free = net.listen(0) ?? net.Listener(-1, 0)
   let port = free.port
   free.close_listener()
-  let c = calling(settings(0), 1, "127.0.0.1:{port}", true)
+  let c = calling(settings(0), "127.0.0.1:{port}", true)
   c.mail.send(b("too early"))
   assert(next(c.trouble).starts_with("1: "))
   let _ = next(c.trouble)
   let listener = net.listen_on("127.0.0.1", port)
   let got: Channel[String] = channel()
-  spawn link.accept(settings(1), listener, fn(_who, _disk) => true, fn(_who, data) => note(got, "", data), fn(_who, _why) => got.send("trouble"))
+  var own = settings(1)
+  own.me = "127.0.0.1:{port}"
+  spawn link.accept(own, listener, fn(_who) => true, fn(_who, data) => note(got, "", data), fn(_who, _why) => got.send("trouble"))
   assert_eq(next(c.met), "1 disk 1")
   c.mail.send(b("in time"))
   assert_eq(next(got), "in time")
@@ -124,7 +134,7 @@ fn test_a_server_that_isnt_there_yet() -> ! {
   listener.close_listener()
 
   // The mail ends while nobody is there.
-  let d = calling(settings(0), 1, "127.0.0.1:{port}", true)
+  let d = calling(settings(0), "127.0.0.1:{port}", true)
   let _ = next(d.trouble)
   d.mail.close()
 }
@@ -134,36 +144,40 @@ fn test_another_key_team_or_place() -> ! {
   let at = "127.0.0.1:{h.port}"
   var wrong = settings(0)
   wrong.key = b("another key")
-  let a = calling(wrong, 1, at, true)
-  assert_eq(next(h.trouble), "-1: it doesn't have this team's key")
+  let a = calling(wrong, at, true)
+  assert_eq(next(h.trouble), ": it doesn't have this team's key")
   assert_eq(next(a.trouble), "1: the connection was closed")
   a.mail.close()
 
   var other = settings(0)
   other.team = "bank"
-  let c = calling(other, 1, at, true)
-  assert_eq(next(h.trouble), "-1: server 0 of bank takes this one for its server 1, but it's server 1 of shop: give every server the same list")
+  let c = calling(other, at, true)
+  assert_eq(next(h.trouble), ": 0 of the team \"bank\" takes this server for {at}, but it's {at} of \"shop\": give every server the same list")
   c.mail.close()
 
-  let d = calling(settings(0), 2, at, true)
-  assert_eq(next(h.trouble), "-1: server 0 of shop takes this one for its server 2, but it's server 1 of shop: give every server the same list")
+  let d = calling(settings(0), "localhost:{h.port}", true)
+  assert_eq(next(h.trouble), ": 0 of the team \"shop\" takes this server for localhost:{h.port}, but it's {at} of \"shop\": give every server the same list")
   d.mail.close()
 
-  let e = calling(settings(1), 1, at, true)
-  assert(next(h.trouble).contains("server 1 of shop takes this one"))
+  // Someone who says it's this very server.
+  var twin = settings(1)
+  twin.me = at
+  let e = calling(twin, at, true)
+  assert(next(h.trouble).contains("{at} of the team \"shop\" takes this server for {at}"))
   e.mail.close()
   h.listener.close_listener()
 }
 
 // ================================================================ attacks
 
-fn signed_hello(version: Int) -> Bytes! {
+fn signed_hello(version: Int, port: Int) -> Bytes! {
   var w = wire.Writer()
   w.int(version)
   w.text("shop")
-  w.int(0)
-  w.int(1)
+  w.text("0")
+  w.text("127.0.0.1:{port}")
   w.bytes(b("disk 0"))
+  w.bytes(b("the list"))
   w.bytes(crypto.random_bytes(32))
   w.bytes(crypto.mlkem768_public_key(crypto.random_bytes(64)))
   let hello = w.done()
@@ -192,25 +206,25 @@ fn test_strangers() -> ! {
   let h = hearing(settings(1), true)
   let nothing = b("")
   // Nothing, too much, rubbish, and a part.
-  assert_eq(attack(h, nothing, nothing), "-1: nothing arrived within 600 ms")
-  assert_eq(attack(h, b("GET / HTTP/1.1\r\n\r\n"), nothing), "-1: a message of 1195725856 bytes is more than the 8192 allowed")
-  assert_eq(attack(h, framed(b("hi")), nothing), "-1: it doesn't have this team's key")
-  assert_eq(attack(h, framed(b("x".repeat(500))), nothing), "-1: it doesn't have this team's key")
+  assert_eq(attack(h, nothing, nothing), ": nothing arrived within 600 ms")
+  assert_eq(attack(h, b("GET / HTTP/1.1\r\n\r\n"), nothing), ": a message of 1195725856 bytes is more than the 8192 allowed")
+  assert_eq(attack(h, framed(b("hi")), nothing), ": it doesn't have this team's key")
+  assert_eq(attack(h, framed(b("x".repeat(500))), nothing), ": it doesn't have this team's key")
 
   // Newer servers.
-  assert(attack(h, framed(signed_hello(2)), nothing).contains("update the older one"))
+  assert(attack(h, framed(signed_hello(2, h.port)), nothing).contains("update the older one"))
 
   // One wrong byte anywhere in a real hello.
-  let hello = signed_hello(1)
+  let hello = signed_hello(1, h.port)
   for at in [0, 5, 40, 700, hello.len() - 1] {
     var bad = hello.to_list()
     bad[at] = bad[at] ^ 1
-    assert_eq(attack(h, framed(bad.to_bytes()), nothing), "-1: it doesn't have this team's key")
+    assert_eq(attack(h, framed(bad.to_bytes()), nothing), ": it doesn't have this team's key")
   }
 
   // A real hello sent again by someone who listened in: they can't seal
   // anything, so nobody was met.
-  assert_eq(attack(h, framed(hello), framed(b("x".repeat(40)))), "-1: a message wasn't sealed with this connection's key")
+  assert_eq(attack(h, framed(hello), framed(b("x".repeat(40)))), ": a message wasn't sealed with this connection's key")
   assert_eq(h.met.receive_within(0).value() ?? "nobody", "nobody")
 
   // A drop at a time never gets there.
@@ -225,7 +239,7 @@ fn test_strangers() -> ! {
     i += 1
     said = h.trouble.receive_within(50).value() ?? ""
   }
-  assert(said == "-1: it took too long" or said.starts_with("-1: nothing arrived within"), said)
+  assert(said == ": it took too long" or said.starts_with(": nothing arrived within"), said)
   let late = link.take(link.Line(conn, nothing), 4, 100, time.now_ms() - 1) catch e {
     assert_eq(e.message, "it took too long")
     link.Frame(link.Line(conn, nothing), nothing)

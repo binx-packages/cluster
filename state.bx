@@ -89,6 +89,7 @@ type State {
   locks: Map[String, List[Place]] = {}
   sessions: Map[Int, Session] = {}
   servers: List[Member] = [] // empty: they haven't all met yet
+  arranged: Int = 0 // the entry that last changed them (or a snapshot after it)
 
   // What the last change did, for the server it happens on. Not part of
   // what servers share.
@@ -127,12 +128,14 @@ type State {
         // Two leaders in a row may both have said it.
         if self.servers.len() == 0 {
           self.servers = servers
+          self.arranged = self.applied
         }
         return
       }
       Replaced(server, disk) -> {
         if server < self.servers.len() and self.servers[server].address != "" {
           self.servers[server].disk = disk
+          self.arranged = self.applied
           self.renewed = server
         }
         return
@@ -140,6 +143,7 @@ type State {
       Gone(server) -> {
         if server < self.servers.len() and self.servers[server].leaving {
           self.servers[server] = Member("", "".to_bytes())
+          self.arranged = self.applied
           self.renewed = server
           for id in self.sessions.keys() {
             if self.server_of(id) == server {
@@ -330,6 +334,7 @@ type State {
       self.answer = Answer(not self.servers[at].leaving, self.applied)
       return
     }
+    self.arranged = self.applied
     let new = Member(address, "".to_bytes())
     let free = self.place_of("")
     if free >= 0 {
@@ -354,6 +359,7 @@ type State {
       self.answer = Answer(false, self.applied)
     } else if at >= 0 {
       self.servers[at].leaving = true
+      self.arranged = self.applied
     }
   }
 
@@ -486,6 +492,7 @@ fn restored(data: Bytes) -> State {
     s.sessions[id] = one
   }
   s.servers = read_members(r).all
+  s.arranged = s.applied
   s
 }
 

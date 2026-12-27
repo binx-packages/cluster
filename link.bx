@@ -29,11 +29,20 @@ let VERSION = 1
 
 type Link {
   team: String
-  me: Int
+  me: String // this server's address, as in the team's list
+  list: Bytes // a sum of the list this server was started with
   key: Bytes
   disk: Bytes
   patience: Int = 3_000 // ms to connect, to write, and without hearing anything
   max: Int = 268_435_456 // bytes in one message
+}
+
+// The server on the other side.
+type Other {
+  address: String
+  disk: Bytes // its folder's name
+  list: Bytes // a sum of its list
+  called: Bool // it made the connection
 }
 
 // A connection, and what was read from it but not used yet.
@@ -119,20 +128,20 @@ private fn checked(key: Bytes, step: String, before: Bytes, data: Bytes) -> Byte
 // What a connection was agreed on.
 private type Agreed {
   line: Line
-  who: Int
-  disk: Bytes // the other server's folder
+  other: Other
   key: Bytes
 }
 
 // From the caller's side.
-private fn call(l: Link, conn: net.Conn, to: Int) -> Agreed! {
+private fn call(l: Link, conn: net.Conn, to: String) -> Agreed! {
   let seed = crypto.random_bytes(64)
   var w = wire.Writer()
   w.int(VERSION)
   w.text(l.team)
-  w.int(l.me)
-  w.int(to)
+  w.text(l.me)
+  w.text(to)
   w.bytes(l.disk)
+  w.bytes(l.list)
   w.bytes(crypto.random_bytes(32))
   w.bytes(crypto.mlkem768_public_key(seed))
   let hello = w.done()
@@ -144,8 +153,10 @@ private fn call(l: Link, conn: net.Conn, to: Int) -> Agreed! {
   r.bytes()
   let disk = r.b
   r.bytes()
+  let list = r.b
+  r.bytes()
   let secret = crypto.mlkem768_decapsulate(seed, r.b)
-  Agreed(got.line, to, disk, session_key(l.key, secret, said + got.data))
+  Agreed(got.line, Other(to, disk, list, false), session_key(l.key, secret, said + got.data))
 }
 
 // From the other side.
@@ -158,36 +169,38 @@ private fn answer(l: Link, conn: net.Conn) -> Agreed! {
   }
   r.bytes()
   let team = r.text()
-  r.int()
-  let from = r.n
-  r.int()
-  if team != l.team or r.n != l.me or from == l.me {
-    return Invalid("server {from} of {team} takes this one for its server {r.n}, but it's server {l.me} of {l.team}: give every server the same list")
+  r.bytes()
+  let from = r.text()
+  r.bytes()
+  if team != l.team or r.text() != l.me or from == l.me {
+    return Invalid("{from} of the team \"{team}\" takes this server for {r.text()}, but it's {l.me} of \"{l.team}\": give every server the same list")
   }
   r.bytes()
   let disk = r.b
+  r.bytes()
+  let list = r.b
   r.bytes()
   r.bytes()
   let sent = crypto.mlkem768_encapsulate(r.b)
   var w = wire.Writer()
   w.bytes(l.disk)
+  w.bytes(l.list)
   w.bytes(sent.ciphertext)
   w.bytes(crypto.random_bytes(32))
   let hello = w.done()
   let said = hello + signed(l.key, "called", got.data + hello)
   let _ = conn.write_bytes_within(framed(said), l.patience)
-  Agreed(got.line, from, disk, session_key(l.key, sent.secret, got.data + said))
+  Agreed(got.line, Other(from, disk, list, true), session_key(l.key, sent.secret, got.data + said))
 }
 
 // ================================================================ calling
 
-// Sends server `to` what comes in `mail`, for as long as `mail` is open.
-// `met` says whether this is the server it should be (its number and its
-// folder), and `trouble` hears why there's no connection.
-fn send(l: Link, to: Int, address: String, mail: Channel[Bytes], met: fn(Int, Bytes) -> Bool, trouble: fn(Int, String)) {
+// Sends the server at `to` what comes in `mail`, for as long as `mail` is
+// open. `met` says whether this is the server it should be, and `trouble` hears why there's no connection.
+fn send(l: Link, to: String, mail: Channel[Bytes], met: fn(Other) -> Bool, trouble: fn(String, String)) {
   var pause = 50
   while true {
-    let ok = one_call(l, to, address, mail, met) catch e {
+    let ok = one_call(l, to, mail, met) catch e {
       trouble(to, e.message)
       false
     }
@@ -209,8 +222,8 @@ fn send(l: Link, to: Int, address: String, mail: Channel[Bytes], met: fn(Int, By
 }
 
 // true: there's nothing more to send, ever.
-private fn one_call(l: Link, to: Int, address: String, mail: Channel[Bytes], met: fn(Int, Bytes) -> Bool) -> Bool! {
-  let at = split(address)
+private fn one_call(l: Link, to: String, mail: Channel[Bytes], met: fn(Other) -> Bool) -> Bool! {
+  let at = split(to)
   let conn = net.connect_within(at.host, at.port, l.patience)
   let over = talk(l, conn, to, mail, met) catch e {
     conn.close()
@@ -220,10 +233,10 @@ private fn one_call(l: Link, to: Int, address: String, mail: Channel[Bytes], met
   over
 }
 
-private fn talk(l: Link, conn: net.Conn, to: Int, mail: Channel[Bytes], met: fn(Int, Bytes) -> Bool) -> Bool! {
+private fn talk(l: Link, conn: net.Conn, to: String, mail: Channel[Bytes], met: fn(Other) -> Bool) -> Bool! {
   let a = call(l, conn, to)
-  if not met(a.who, a.disk) {
-    return Conflict("it has another folder than before")
+  if not met(a.other) {
+    return Conflict("it isn't taken in: it has another folder than before, or isn't in the team")
   }
   // An empty message first, so that the other side knows this one is really
   // here, and one whenever there's nothing to say for a while.
@@ -269,7 +282,7 @@ fn split(address: String) -> Address! {
 
 // Takes the others' connections, and gives each message to `got`, until it
 // says false. An empty one only says that the other server is there.
-fn accept(l: Link, listener: net.Listener, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes) -> Bool, trouble: fn(Int, String)) {
+fn accept(l: Link, listener: net.Listener, met: fn(Other) -> Bool, got: fn(String, Bytes) -> Bool, trouble: fn(String, String)) {
   while true {
     match listener.accept() {
       some(conn) -> {
@@ -282,14 +295,14 @@ fn accept(l: Link, listener: net.Listener, met: fn(Int, Bytes) -> Bool, got: fn(
   }
 }
 
-private fn hear(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes) -> Bool, trouble: fn(Int, String)) {
+private fn hear(l: Link, conn: net.Conn, met: fn(Other) -> Bool, got: fn(String, Bytes) -> Bool, trouble: fn(String, String)) {
   listen(l, conn, met, got) catch e {
-    trouble(-1, e.message)
+    trouble("", e.message)
   }
   conn.close()
 }
 
-private fn listen(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes) -> Bool) -> ! {
+private fn listen(l: Link, conn: net.Conn, met: fn(Other) -> Bool, got: fn(String, Bytes) -> Bool) -> ! {
   let a = answer(l, conn)
   var line = a.line
   var n = 0
@@ -300,10 +313,10 @@ private fn listen(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(
     match crypto.aes256_gcm_open(a.key, nonce(n), f.data, "".to_bytes()) {
       some(data) -> {
         // Only now is it sure that the hello wasn't an old one, sent again.
-        if n == 1 and not met(a.who, a.disk) {
-          return Conflict("it has another folder than before")
+        if n == 1 and not met(a.other) {
+          return Conflict("it isn't taken in: it has another folder than before, or isn't in the team")
         }
-        if not got(a.who, data) {
+        if not got(a.other.address, data) {
           return // this server left
         }
       }
