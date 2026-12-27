@@ -1,0 +1,230 @@
+import agree
+import fs
+import math
+import store
+
+fn folder(name: String) -> String! {
+  let f = "{fs.temp_dir()}/{name}"
+  fs.remove_all(f) catch _ {}
+  f
+}
+
+fn server() -> agree.Raft {
+  agree.Raft(me: 0, size: 3, chance: 7)
+}
+
+fn data(n: Int) -> Bytes {
+  "change {n}".to_bytes()
+}
+
+// The same server, as the disk remembers it.
+fn same(a: agree.Raft, b: agree.Raft) {
+  assert_eq(b.term, a.term)
+  assert_eq(b.voted, a.voted)
+  assert_eq(b.base, a.base)
+  assert_eq(b.base_term, a.base_term)
+  assert_eq(b.log, a.log)
+  let no = "(none)".to_bytes()
+  assert_eq(b.snapshot ?? no, a.snapshot ?? no)
+}
+
+fn open(f: String) -> store.Store! {
+  store.open(f, "server 0 of shop", 3)
+}
+
+fn why(f: String) -> String {
+  match open(f) {
+    ok(_) -> "it opened"
+    err(e) -> e.message.replace(f, "FOLDER")
+  }
+}
+
+fn test_a_new_folder_and_the_same_again() -> ! {
+  let f = folder("new")
+  let a = open(f)
+  assert_eq(a.disk.len(), 16)
+  a.close()
+  let b = open(f)
+  assert(b.disk == a.disk)
+  same(server(), b.raft(server()))
+  b.close()
+
+  // An empty folder is another server.
+  let other = open(folder("other"))
+  assert(other.disk != a.disk)
+  other.close()
+}
+
+fn test_votes_entries_and_peers_come_back() -> ! {
+  let f = folder("back")
+  var s = open(f)
+  var r = server()
+  r.term = 4
+  r.voted = 2
+  s = s.keep(r)
+  s = s.met(1, "one".to_bytes())
+  r.log = [agree.Entry(3, data(1)), agree.Entry(4, data(2)), agree.Entry(4, "".to_bytes())]
+  r.changed = 1
+  s = s.keep(r)
+  r.changed = 0
+  s = s.keep(r) // nothing new
+  s.close()
+
+  var again = open(f)
+  same(r, again.raft(server()))
+  assert_eq(again.peers, ["".to_bytes(), "one".to_bytes(), "".to_bytes()])
+
+  // A new leader replaces what didn't count yet.
+  r.term = 5
+  r.voted = -1
+  r.log = [agree.Entry(3, data(1)), agree.Entry(5, data(9))]
+  r.changed = 2
+  again = again.keep(r)
+  again.close()
+  let third = open(f)
+  same(r, third.raft(server()))
+  third.close()
+}
+
+fn test_snapshots() -> ! {
+  let f = folder("snapshots")
+  var s = open(f)
+  var r = server()
+  r.term = 2
+  for i in 1..11 {
+    r.log.push(agree.Entry(2, data(i)))
+  }
+  r.changed = 1
+  r.commit = 10
+  s = s.keep(r)
+  s = s.met(2, "two".to_bytes())
+  let long = fs.read_bytes("{f}/log")
+  r.compact(7, "seven".to_bytes())
+  r.changed = 0
+  s = s.keep(r)
+  s.close()
+  assert(fs.size("{f}/log") < long.len())
+  s = open(f)
+  same(r, s.raft(server()))
+  assert_eq(s.peers[2], "two".to_bytes())
+  s.close()
+
+  // The power went after the snapshot, before the shorter log.
+  fs.write_bytes("{f}/log", long)
+  s = open(f)
+  same(r, s.raft(server()))
+  s.close()
+
+  // The snapshot came from another server, whose list was a different one.
+  r.base = 9
+  r.base_term = 3
+  r.snapshot = "nine".to_bytes()
+  r.log = []
+  s = open(f)
+  s = s.keep(r)
+  s.close()
+  fs.write_bytes("{f}/log", long)
+  s = open(f)
+  same(r, s.raft(server()))
+  s.close()
+}
+
+fn test_a_batch_cut_by_the_power_is_dropped() -> ! {
+  let f = folder("cut")
+  var s = open(f)
+  var r = server()
+  r.term = 1
+  r.log = [agree.Entry(1, data(1))]
+  r.changed = 1
+  s = s.keep(r)
+  let sure = r
+  let promised = s.size
+  r.log.push(agree.Entry(1, data(2)))
+  r.voted = 1
+  r.changed = 2
+  s = s.keep(r)
+  s.close()
+  let all = fs.read_bytes("{f}/log")
+  for n in promised..all.len() {
+    fs.write_bytes("{f}/log", all.slice(0, n))
+    let back = open(f)
+    let got = back.raft(server())
+    back.close()
+    // All that was promised, and of the rest a part at most.
+    assert(got.log.slice(0, 1) == sure.log)
+    assert_eq(got.term, 1)
+
+    // Or with rubbish where the rest should be.
+    var bad = all.to_list()
+    for i in n..all.len() {
+      bad[i] = math.random_int(0, 255)
+    }
+    fs.write_bytes("{f}/log", bad.to_bytes())
+    let other = open(f)
+    assert(other.raft(server()).log.slice(0, 1) == sure.log)
+    other.close()
+  }
+}
+
+// One wrong bit in what the disk had promised: it says so.
+fn test_damage_is_an_error() -> ! {
+  let f = folder("damage")
+  var s = open(f)
+  var r = server()
+  r.term = 1
+  for i in 1..4 {
+    r.log.push(agree.Entry(1, data(i)))
+    r.changed = i
+    s = s.keep(r)
+  }
+  let last = s.size
+  s.close()
+  let all = fs.read_bytes("{f}/log")
+  assert_eq(all.len(), last)
+  let told = "the folder \"FOLDER\" is damaged: its log isn't as it was written. This server can't trust what it remembers: empty the folder, and the others will give it everything again"
+  // The last batch is the only one nothing vouches for yet.
+  for i in 0..last - 60 {
+    var bad = all.to_list()
+    bad[i] = bad[i] ^ 1 << i % 8
+    fs.write_bytes("{f}/log", bad.to_bytes())
+    assert_eq(why(f), told)
+  }
+
+  fs.write_bytes("{f}/log", "".to_bytes())
+  assert(why(f).contains("its log and its snapshot don't go together"))
+}
+
+fn test_a_damaged_snapshot() -> ! {
+  let f = folder("snapshot")
+  var s = open(f)
+  var r = server()
+  r.log = [agree.Entry(1, data(1)), agree.Entry(1, data(2))]
+  r.changed = 1
+  r.commit = 2
+  s = s.keep(r)
+  let first = fs.read_bytes("{f}/log")
+  r.compact(1, "one".to_bytes())
+  s = s.keep(r)
+  s.close()
+  let good = fs.read_bytes("{f}/snapshot")
+  for bad in ["".to_bytes(), good.slice(0, 9), good + "x".to_bytes()] {
+    fs.write_bytes("{f}/snapshot", bad)
+    assert(why(f).contains("its snapshot isn't as it was written"))
+  }
+  fs.remove("{f}/snapshot")
+  assert(why(f).contains("its log and its snapshot don't go together"))
+  fs.write_bytes("{f}/snapshot", good)
+  fs.remove("{f}/log")
+  assert(why(f).contains("it has a snapshot but no log"))
+  assert(first.len() > 0)
+}
+
+fn test_another_servers_folder() -> ! {
+  let f = folder("whose")
+  let s = open(f)
+  s.close()
+  match store.open(f, "server 1 of shop", 3) {
+    ok(_) -> assert(false, "it opened")
+    err(e) -> assert_eq(e.message.replace(f, "FOLDER"), "the folder \"FOLDER\" is of server 0 of shop, not of server 1 of shop")
+  }
+}

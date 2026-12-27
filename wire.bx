@@ -1,0 +1,180 @@
+/*
+  wire.bx: messages and entries as bytes, for the network and the disk.
+
+  Numbers take 7 bits a byte, lowest first, so small ones take one byte.
+  A Reader that runs past the end remembers it (`bad`) instead of failing at
+  each step: whoever reads checks once, at the end.
+*/
+
+import agree
+
+type Writer {
+  out: List[Byte] = []
+
+  // Never negative.
+  var fn int(self, n: Int) {
+    var left = n
+    while left > 127 {
+      self.out.push(left & 127 | 128)
+      left = left >> 7
+    }
+    self.out.push(left)
+  }
+
+  var fn bool(self, b: Bool) {
+    self.out.push(b ? 1 : 0)
+  }
+
+  var fn bytes(self, b: Bytes) {
+    self.int(b.len())
+    self.out.append(b)
+  }
+
+  var fn text(self, s: String) {
+    self.bytes(s.to_bytes())
+  }
+
+  fn done(self) -> Bytes {
+    self.out.to_bytes()
+  }
+}
+
+type Reader {
+  data: Bytes
+  b: Bytes // what `bytes` read
+  at: Int = 0
+  bad: Bool = false
+  n: Int = 0 // what `int` read
+
+  var fn int(self) {
+    self.n = 0
+    var shift = 0
+    while self.at < self.data.len() and shift < 63 {
+      let c = self.data.byte(self.at)
+      self.at += 1
+      self.n = self.n | (c & 127) << shift
+      if c < 128 {
+        return
+      }
+      shift += 7
+    }
+    self.fail()
+  }
+
+  var fn bytes(self) {
+    self.int()
+    if self.n > self.data.len() - self.at {
+      self.fail()
+      return
+    }
+    let end = self.at + self.n
+    self.b = self.data.slice(self.at, end)
+    self.at = end
+  }
+
+  var fn fail(self) {
+    self.bad = true
+    self.n = 0
+    self.b = "".to_bytes()
+    self.at = self.data.len()
+  }
+
+  fn text(self) -> String {
+    self.b.to_string() ?? ""
+  }
+
+  // Everything was there, and nothing is left.
+  fn whole(self) -> Bool {
+    not self.bad and self.at == self.data.len()
+  }
+}
+
+fn reader(data: Bytes) -> Reader {
+  Reader(data, data)
+}
+
+// ================================================================ messages
+
+private fn number_of(k: agree.Kind) -> Int {
+  match k {
+    WouldYou -> 0
+    WouldYouAnswer -> 1
+    Vote -> 2
+    VoteAnswer -> 3
+    Append -> 4
+    AppendAnswer -> 5
+    Install -> 6
+  }
+}
+
+private fn kind_of(n: Int) -> agree.Kind? {
+  match n {
+    0 -> agree.WouldYou
+    1 -> agree.WouldYouAnswer
+    2 -> agree.Vote
+    3 -> agree.VoteAnswer
+    4 -> agree.Append
+    5 -> agree.AppendAnswer
+    6 -> agree.Install
+    _ -> none
+  }
+}
+
+fn message(m: agree.Message) -> Bytes {
+  var w = Writer()
+  w.int(number_of(m.kind))
+  w.int(m.from)
+  w.int(m.to)
+  w.int(m.term)
+  w.bool(m.ok)
+  w.int(m.index)
+  w.int(m.index_term)
+  w.int(m.commit)
+  w.int(m.round)
+  w.int(m.entries.len())
+  for e in m.entries {
+    w.int(e.term)
+    w.bytes(e.data)
+  }
+  match m.snapshot {
+    some(s) -> {
+      w.bool(true)
+      w.bytes(s)
+    }
+    none -> w.bool(false)
+  }
+  w.done()
+}
+
+// none: these bytes aren't a message.
+fn read_message(data: Bytes) -> agree.Message? {
+  var r = reader(data)
+  var v: List[Int] = []
+  for _ in 0..10 {
+    r.int()
+    v.push(r.n)
+  }
+  var entries: List[agree.Entry] = []
+  for _ in 0..v[9] {
+    r.int()
+    let term = r.n
+    r.bytes()
+    if r.bad {
+      return none
+    }
+    entries.push(agree.Entry(term, r.b))
+  }
+  var snapshot: Bytes? = none
+  r.int()
+  if r.n == 1 {
+    r.bytes()
+    snapshot = r.b
+  }
+  if not r.whole() {
+    return none
+  }
+  match kind_of(v[0]) {
+    some(kind) -> agree.Message(kind: kind, from: v[1], to: v[2], term: v[3], ok: v[4] == 1, index: v[5], index_term: v[6], commit: v[7], round: v[8], entries: entries, snapshot: snapshot)
+    none -> none
+  }
+}

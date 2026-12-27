@@ -3,7 +3,8 @@
   messages, and loses, repeats and reorders them. After every step:
 
     - a term has one leader at most;
-    - an entry that counted is the same everywhere, forever.
+    - an entry that counted is the same everywhere, forever;
+    - what the core said has to go to the disk is all there is to know.
 */
 
 import agree
@@ -11,6 +12,7 @@ import math
 
 type World {
   servers: List[agree.Raft]
+  disks: List[agree.Raft]
   up: List[Bool]
   cut: List[Bool] // servers nobody reaches
   wire: List[agree.Message] = []
@@ -18,8 +20,37 @@ type World {
   seen: List[Int] // how far each server's entries were compared
   leaders: Map[Int, Int] = {}
   said: Int = 0
+  busy: Bool = true
 
+  // Keeps what changed, as store.bx does, before anything is sent.
+  var fn keep(self, i: Int) {
+    let r = self.servers[i]
+    var d = self.disks[i]
+    if r.base != d.base {
+      d.log = r.log
+    } else if r.changed > 0 {
+      d.log.truncate(r.changed - 1 - r.base)
+      for at in r.changed..r.last() + 1 {
+        d.log.push(r.entry(at))
+      }
+    }
+    assert_eq(d.log, r.log)
+    d.term = r.term
+    d.voted = r.voted
+    d.base = r.base
+    d.base_term = r.base_term
+    d.snapshot = r.snapshot
+    self.disks[i] = d
+    self.servers[i].changed = 0
+  }
+
+  // Sometimes later: a busy server takes several messages before it keeps
+  // and sends. A crash in between loses both.
   var fn collect(self, i: Int) {
+    if self.busy and math.random_int(1, 3) == 1 {
+      return
+    }
+    self.keep(i)
     for m in self.servers[i].out {
       self.wire.push(m)
     }
@@ -78,6 +109,7 @@ type World {
 
   // No faults for a while: time enough to agree on everything.
   var fn calm(self) {
+    self.busy = false
     self.up = List.filled(self.up.len(), true)
     self.cut = List.filled(self.cut.len(), false)
     for _ in 0..200 {
@@ -110,7 +142,7 @@ fn world(n: Int) -> World {
   for i in 0..n {
     all.push(agree.started(agree.Raft(me: i, size: n, chance: math.random_int(1, 1_000_000), batch: 3)))
   }
-  World(servers: all, up: List.filled(n, true), cut: List.filled(n, false), seen: List.filled(n, 0))
+  World(servers: all, disks: all, up: List.filled(n, true), cut: List.filled(n, false), seen: List.filled(n, 0))
 }
 
 fn chaos(n: Int, steps: Int) {
@@ -129,13 +161,13 @@ fn chaos(n: Int, steps: Int) {
     } else if what == 21 {
       w.up[i] = false
     } else if what <= 23 and not w.up[i] {
-      w.servers[i] = agree.started(w.servers[i])
+      w.servers[i] = agree.started(w.disks[i])
       w.up[i] = true
     } else if what == 24 {
       w.cut[i] = not w.cut[i]
     } else if what == 25 and w.up[i] {
       var r = w.servers[i]
-      r.compact(w.servers[i].commit, "as of {w.servers[i].commit}".to_bytes())
+      r.compact(w.seen[i], "as of {w.seen[i]}".to_bytes())
       w.servers[i] = r
     } else if what <= 30 and w.wire.len() > 0 {
       let at = math.random_int(0, w.wire.len() - 1)
@@ -169,6 +201,18 @@ fn test_five_servers_never_disagree() {
   for _ in 0..30 {
     chaos(5, 3_000)
   }
+}
+
+fn test_one_server_alone() {
+  chaos(1, 500)
+  var r = agree.started(agree.Raft(me: 0, size: 1, chance: 1))
+  for _ in 0..20 {
+    r.tick()
+  }
+  r.propose("latte".to_bytes())
+  assert_eq(r.commit, 2)
+  assert_eq(r.confirmed(), r.round)
+  assert_eq(r.out.len(), 0)
 }
 
 // ================================================================ rare moments, built on purpose
@@ -293,4 +337,16 @@ fn test_an_old_leader_learns_it_was_replaced() {
   assert_eq(old.role, agree.Follower)
   assert_eq(old.term, 6)
   assert_eq(old.batch, 256)
+}
+
+// Between two saves, one leader adds an entry at the end and the next one
+// replaces an earlier one: the earlier place is what counts.
+fn test_the_first_change_since_the_last_save_counts() {
+  var r = kept(1, [entry(1, "a"), entry(1, "b"), entry(1, "c")])
+  assert_eq(r.changed, 0)
+  r.receive(agree.Message(kind: agree.Append, from: 1, to: 0, term: 1, index: 3, index_term: 1, entries: [entry(1, "d")]))
+  assert_eq(r.changed, 4)
+  r.receive(agree.Message(kind: agree.Append, from: 2, to: 0, term: 2, index: 1, index_term: 1, entries: [entry(2, "x")]))
+  assert_eq(r.changed, 2)
+  assert_eq(r.log, [entry(1, "a"), entry(2, "x")])
 }

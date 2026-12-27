@@ -1,0 +1,335 @@
+/*
+  store.bx: what a server keeps on disk, so that it can restart without
+  forgetting a vote or a change it said yes to.
+
+  Two files in one folder:
+
+    snapshot   everything up to some entry, as one value
+    log        the entries after it, and each vote, one record after another
+
+  A record is its length, a checksum and its content. A batch of records is
+  synced as a whole, and starts with a Mark: how long the file was when the
+  last batch was safely on the disk. So damage can be told apart: after the
+  last Mark it's a batch the power cut in half, which nobody was told about
+  and which is dropped; before it, the disk lost something it had promised,
+  and this server must not go on as if it knew everything.
+*/
+
+import agree
+import crypto
+import fs
+import gzip
+import wire
+
+// The first byte of a record says what it is.
+let HEAD = 1 // the folder, and where the log starts
+let STATE = 2 // the term and the vote
+let ENTRY = 3 // one entry: it replaces whatever was there from its place on
+let PEER = 4 // the folder another server had when they first met
+let MARK = 5 // everything before this place was on the disk
+
+type Store {
+  folder: String
+  who: String // the team, its servers, and which of them this is
+  disk: Bytes // a random name for this folder: an empty one is another server
+  file: fs.File
+  size: Int = 0 // bytes in the log, all of them synced
+  peers: List[Bytes] = [] // empty: not met yet
+  term: Int = 0
+  voted: Int = -1
+  base: Int = 0
+  base_term: Int = 0
+  snapshot: Bytes? = none
+  log: List[agree.Entry] = [] // only what `open` found
+  batch: List[Byte] = []
+
+  // Puts on disk what changed in `r` since the last time. It comes back
+  // when it's really there; when it fails, this server must stop.
+  fn keep(self, r: agree.Raft) -> Store! {
+    if r.base != self.base {
+      return self.shorten(r)
+    }
+    var s = self
+    if r.term != s.term or r.voted != s.voted {
+      s.term = r.term
+      s.voted = r.voted
+      s.add(state(r.term, r.voted))
+    }
+    if r.changed > 0 {
+      for i in r.changed..r.last() + 1 {
+        s.add(entry(i, r.entry(i)))
+      }
+    }
+    s.sync()
+  }
+
+  // Remembers another server's folder, before the first yes to it.
+  fn met(self, who: Int, disk: Bytes) -> Store! {
+    var s = self
+    s.peers[who] = disk
+    s.add(peer(who, disk))
+    s.sync()
+  }
+
+  // Older entries are in a snapshot now: it's written, then a shorter log.
+  // Each takes the old one's place in one step. If the power goes between
+  // the two, `open` finds a snapshot newer than the log, and that's fine.
+  private fn shorten(self, r: agree.Raft) -> Store! {
+    var w = wire.Writer()
+    w.int(r.base)
+    w.int(r.base_term)
+    w.bytes(r.snapshot ?? "".to_bytes())
+    replace(self.folder, "snapshot", record(w.done()))
+    self.file.close()
+    var s = self
+    s.term = r.term
+    s.voted = r.voted
+    s.base = r.base
+    s.base_term = r.base_term
+    s.fresh(r.log)
+  }
+
+  // Starts a new log, with only what counts.
+  fn fresh(self, log: List[agree.Entry]) -> Store! {
+    var all: List[Byte] = []
+    all.append(record(head(self.who, self.disk, self.base, self.base_term)))
+    all.append(record(state(self.term, self.voted)))
+    for i in 0..self.peers.len() {
+      if self.peers[i].len() > 0 {
+        all.append(record(peer(i, self.peers[i])))
+      }
+    }
+    for i in 0..log.len() {
+      all.append(record(entry(self.base + 1 + i, log[i])))
+    }
+    all.append(record(mark(all.len())))
+    replace(self.folder, "log", all.to_bytes())
+    var s = self
+    s.file = fs.open_append("{self.folder}/log")
+    s.size = all.len()
+    s
+  }
+
+  private var fn add(self, content: Bytes) {
+    if self.batch.len() == 0 {
+      self.batch.append(record(mark(self.size)))
+    }
+    self.batch.append(record(content))
+  }
+
+  private fn sync(self) -> Store! {
+    if self.batch.len() == 0 {
+      return self
+    }
+    self.file.write_block(self.batch.to_bytes())
+    self.file.sync()
+    var s = self
+    s.size += s.batch.len()
+    s.batch = []
+    s
+  }
+
+  fn close(self) -> ! {
+    self.file.close()
+  }
+
+  fn read_snapshot(self, data: Bytes) -> Store! {
+    let end = whole_record(data, 0)
+    if end != data.len() or end == 0 {
+      damaged(self.folder, "its snapshot isn't as it was written")?
+    }
+    var r = wire.reader(data.slice(8, end))
+    var s = self
+    r.int()
+    s.base = r.n
+    r.int()
+    s.base_term = r.n
+    r.bytes()
+    s.snapshot = r.b
+    s
+  }
+
+  fn read_log(self, data: Bytes) -> Store! {
+    var s = self
+    var at = 0
+    var before = -1 // the entry before log[0]
+    while at < data.len() {
+      let end = whole_record(data, at)
+      if end == 0 {
+        if promised(data, at) {
+          damaged(self.folder, "its log isn't as it was written")?
+        }
+        break // the last batch, cut in half by the power: nobody was told yes
+      }
+      var r = wire.reader(data.slice(at + 8, end))
+      r.int()
+      let kind = r.n
+      r.int()
+      let n = r.n
+      if kind == HEAD {
+        before = n
+        r.int()
+        r.bytes()
+        s.disk = r.b
+        r.bytes()
+        if r.text() != self.who {
+          return Failed("the folder \"{self.folder}\" is of {r.text()}, not of {self.who}")
+        }
+      } else if kind == STATE {
+        s.term = n
+        r.int()
+        s.voted = r.n - 1
+      } else if kind == PEER {
+        r.bytes()
+        s.peers[n] = r.b
+      } else if kind == ENTRY {
+        r.int()
+        let term = r.n
+        r.bytes()
+        s.log.truncate(n - before - 1)
+        s.log.push(agree.Entry(term, r.b))
+      }
+      at = end
+    }
+    if before < 0 or before > s.base {
+      damaged(self.folder, "its log and its snapshot don't go together")?
+    }
+    // The power went between a new snapshot and its log. What comes after
+    // the snapshot only counts if the log led to it.
+    let extra = s.base - before
+    if extra > 0 {
+      let led = extra <= s.log.len() and s.log[extra - 1].term == s.base_term
+      s.log = led ? s.log.slice(extra, s.log.len()) : []
+    }
+    s
+  }
+
+  // The server as it was, to start again from: what `open` found.
+  fn raft(self, start: agree.Raft) -> agree.Raft {
+    var r = start
+    r.term = self.term
+    r.voted = self.voted
+    r.base = self.base
+    r.base_term = self.base_term
+    r.snapshot = self.snapshot
+    r.log = self.log
+    agree.started(r)
+  }
+}
+
+// ================================================================ opening
+
+// What the folder holds; an empty one is a new server's. `who` says which
+// server of which team it is for, and `size` how many there are.
+fn open(folder: String, who: String, size: Int) -> Store! {
+  fs.make_dir(folder)
+  let path = "{folder}/log"
+  // The file is opened by `fresh`, once it's there.
+  var s = Store(folder: folder, who: who, disk: crypto.random_bytes(16), file: fs.File(-1, path))
+  s.peers = List.filled(size, "".to_bytes())
+  if fs.exists("{folder}/snapshot") {
+    s = s.read_snapshot(fs.read_bytes("{folder}/snapshot"))
+  }
+  if fs.exists(path) {
+    s = s.read_log(fs.read_bytes(path))
+  } else if s.base > 0 {
+    damaged(folder, "it has a snapshot but no log")?
+  }
+  s.fresh(s.log)
+}
+
+private fn damaged(folder: String, why: String) -> ! {
+  Failed("the folder \"{folder}\" is damaged: {why}. This server can't trust what it remembers: empty the folder, and the others will give it everything again")
+}
+
+// Is there a later mark that says the disk had what's at `from`?
+private fn promised(data: Bytes, from: Int) -> Bool {
+  for at in from..data.len() - 9 {
+    if data.byte(at + 8) == MARK and data.uint32_be(at) < 12 and whole_record(data, at) > 0 {
+      var r = wire.reader(data.slice(at + 9, data.len()))
+      r.int()
+      if r.n > from {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// ================================================================ records
+
+private fn head(who: String, disk: Bytes, base: Int, base_term: Int) -> Bytes {
+  var w = wire.Writer()
+  w.int(HEAD)
+  w.int(base)
+  w.int(base_term)
+  w.bytes(disk)
+  w.text(who)
+  w.done()
+}
+
+private fn state(term: Int, voted: Int) -> Bytes {
+  var w = wire.Writer()
+  w.int(STATE)
+  w.int(term)
+  w.int(voted + 1)
+  w.done()
+}
+
+private fn entry(index: Int, e: agree.Entry) -> Bytes {
+  var w = wire.Writer()
+  w.int(ENTRY)
+  w.int(index)
+  w.int(e.term)
+  w.bytes(e.data)
+  w.done()
+}
+
+private fn peer(who: Int, disk: Bytes) -> Bytes {
+  var w = wire.Writer()
+  w.int(PEER)
+  w.int(who)
+  w.bytes(disk)
+  w.done()
+}
+
+private fn mark(size: Int) -> Bytes {
+  var w = wire.Writer()
+  w.int(MARK)
+  w.int(size)
+  w.done()
+}
+
+private fn record(content: Bytes) -> Bytes {
+  var b: List[Byte] = []
+  for n in [content.len(), gzip.crc32c(content, 0)] {
+    b.push(n >> 24 & 255)
+    b.push(n >> 16 & 255)
+    b.push(n >> 8 & 255)
+    b.push(n & 255)
+  }
+  b.append(content)
+  b.to_bytes()
+}
+
+// Where the record at `at` ends; 0 when it isn't whole.
+private fn whole_record(data: Bytes, at: Int) -> Int {
+  if data.len() - at < 8 {
+    return 0
+  }
+  let end = at + 8 + data.uint32_be(at)
+  if end > data.len() or gzip.crc32c(data.slice(at + 8, end), 0) != data.uint32_be(at + 4) {
+    return 0
+  }
+  end
+}
+
+// Puts a file in the place of another, in one step, safe from a power cut.
+private fn replace(folder: String, name: String, data: Bytes) -> ! {
+  let f = fs.create("{folder}/{name}.new")
+  f.write_block(data)
+  f.sync()
+  f.close()
+  fs.rename("{folder}/{name}.new", "{folder}/{name}")
+  fs.sync(folder)
+}

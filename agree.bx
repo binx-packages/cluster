@@ -9,7 +9,7 @@
 
   This file only decides. It has no network, clock or disk: the caller gives
   it messages (`receive`) and time (`tick`), then keeps what changed on disk
-  BEFORE sending what's in `out`.
+  BEFORE sending what's in `out` and before believing `commit`.
 */
 
 enum Role {
@@ -79,6 +79,14 @@ type Raft {
   round: Int = 0
   proposed: Int = 0 // where the last `propose` went; 0: this server doesn't lead
   out: List[Message] = []
+  changed: Int = 0 // the first entry that isn't on disk yet; 0: all are
+
+  // Entries from `index` on have to go to the disk (again).
+  var fn touched(self, index: Int) {
+    if self.changed == 0 or index < self.changed {
+      self.changed = index
+    }
+  }
 
   fn last(self) -> Int {
     self.base + self.log.len()
@@ -183,6 +191,12 @@ type Raft {
   }
 
   var fn ask(self) {
+    if self.size == 1 { // alone, as on a developer's computer
+      self.term += 1
+      self.voted = self.me
+      self.lead()
+      return
+    }
     self.role = Asking
     self.leader = -1
     self.ask_all(WouldYou, self.term + 1)
@@ -265,8 +279,10 @@ type Raft {
     self.heard[self.me] = true
     // An empty entry of its own term: once it counts, so does all before it.
     self.log.push(Entry(self.term, "".to_bytes()))
+    self.touched(self.last())
     self.matched[self.me] = self.last()
     self.signs()
+    self.count()
   }
 
   // ================================================================ entries
@@ -278,8 +294,10 @@ type Raft {
       return
     }
     self.log.push(Entry(self.term, data))
+    self.touched(self.last())
     self.proposed = self.last()
     self.matched[self.me] = self.last()
+    self.count()
     for to in 0..self.size {
       if to != self.me and not self.busy[to] {
         self.send_entries(to)
@@ -326,6 +344,7 @@ type Raft {
       if self.term_at(at) != e.term {
         self.log.truncate(at - self.base - 1)
         self.log.push(e)
+        self.touched(at)
       }
     }
     let known = m.commit < at ? m.commit : at

@@ -1,0 +1,99 @@
+import agree
+import math
+import wire
+
+fn random_bytes(max: Int) -> Bytes {
+  var b: List[Byte] = []
+  for _ in 0..math.random_int(0, max) {
+    b.push(math.random_int(0, 255))
+  }
+  b.to_bytes()
+}
+
+fn random_number() -> Int {
+  math.random_int(0, 9_223_372_036_854_775_807) >> math.random_int(0, 62)
+}
+
+fn random_message(kind: agree.Kind) -> agree.Message {
+  var entries: List[agree.Entry] = []
+  for _ in 0..math.random_int(0, 5) {
+    entries.push(agree.Entry(random_number(), random_bytes(300)))
+  }
+  var snapshot: Bytes? = none
+  if math.random_int(0, 1) == 1 {
+    snapshot = random_bytes(500)
+  }
+  agree.Message(kind: kind, from: math.random_int(0, 6), to: math.random_int(0, 6), term: random_number(), ok: math.random_int(0, 1) == 1, index: random_number(), index_term: random_number(), commit: random_number(), round: random_number(), entries: entries, snapshot: snapshot)
+}
+
+fn test_every_message_comes_back_the_same() {
+  for kind in [agree.WouldYou, agree.WouldYouAnswer, agree.Vote, agree.VoteAnswer, agree.Append, agree.AppendAnswer, agree.Install] {
+    for _ in 0..50 {
+      let m = random_message(kind)
+      match wire.read_message(wire.message(m)) {
+        some(back) -> assert_eq(back, m)
+        none -> assert(false, "lost a message")
+      }
+    }
+  }
+}
+
+fn is_message(data: Bytes) -> Bool {
+  match wire.read_message(data) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// Cut short, or with something behind it, it isn't a message.
+fn test_a_part_of_a_message_is_none() {
+  let m = random_message(agree.Append)
+  let data = wire.message(m)
+  for n in 0..data.len() {
+    assert(not is_message(data.slice(0, n)), "{n} of {data.len()} bytes")
+  }
+  assert(not is_message(data + "x".to_bytes()))
+}
+
+fn test_an_unknown_kind_is_none() {
+  var data = wire.message(random_message(agree.Vote)).to_list()
+  data[0] = 7
+  assert(not is_message(data.to_bytes()))
+}
+
+// Whatever arrives, it never stops the program.
+fn test_any_bytes_can_be_read() {
+  for _ in 0..3000 {
+    let _ = is_message(random_bytes(60))
+  }
+  var data = wire.message(random_message(agree.Install)).to_list()
+  for _ in 0..3000 {
+    let at = math.random_int(0, data.len() - 1)
+    data[at] = math.random_int(0, 255)
+    let _ = is_message(data.to_bytes())
+  }
+}
+
+fn test_text_and_numbers() {
+  var w = wire.Writer()
+  w.text("Café Olimpico")
+  w.int(127)
+  w.int(128)
+  w.bool(true)
+  var r = wire.reader(w.done())
+  r.bytes()
+  assert_eq(r.text(), "Café Olimpico")
+  r.int()
+  assert_eq(r.n, 127)
+  r.int()
+  assert_eq(r.n, 128)
+  r.int()
+  assert_eq(r.n, 1)
+  assert(r.whole())
+
+  // Ten bytes that never end aren't a number.
+  let endless: List[Byte] = List.filled(10, 255)
+  var long = wire.reader(endless.to_bytes())
+  long.int()
+  assert(long.bad)
+}
