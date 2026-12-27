@@ -197,6 +197,7 @@ fn test_a_server_that_doesnt_get_out() -> ! {
   let own = spawn yes(inbox)
   let team = cluster.Team("shop", "10.0.0.1:7400", inbox, own, own, 100, 10, cluster.report)
   assert_eq(failed(fn() => team.remove("10.0.0.2:7400")), "10.0.0.2:7400 still counts in the team \"shop\": it's on its way out, look at `team.status()`")
+  assert_eq(failed(fn() => team.remove("10.0.0.3:7400")), "fine") // it was never there
   inbox.close()
   let _ = own.wait()
 }

@@ -158,7 +158,6 @@ type Settings {
       patience: s.patience,
       lease: s.lease_ms,
       keep: s.changes,
-      max: s.message,
     ), fn(to) => call(calls, to), s.tell) catch e {
       close(listener)
       return e

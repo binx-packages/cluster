@@ -33,7 +33,6 @@ type Setup {
   patience: Int = 3_000 // ms without hearing from a server before it counts as gone
   lease: Int = 10_000 // ms a server may be silent before its locks go to others
   keep: Int = 10_000 // changes in the log before they become a snapshot
-  max: Int = 268_435_456 // bytes in one message
 }
 
 type Held {

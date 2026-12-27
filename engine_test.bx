@@ -777,6 +777,21 @@ fn test_an_old_folder_at_another_place() -> ! {
   assert(w.servers[who].status().ready)
 }
 
+// What a new server is told, cut short.
+fn test_half_a_list_teaches_nothing() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  w = w.another()
+  var e = w.servers[3]
+  let all = w.servers[0].about(address(3))
+  for n in 1..all.len() {
+    e.hear(address(0), all.slice(0, n))
+    assert(not e.joining)
+  }
+  e.hear(address(0), all)
+  assert(not e.joining and not e.gone) // nobody let it in yet
+}
+
 // All of them stop, and one never comes back.
 fn test_all_restart_but_one() -> ! {
   var w = world(3)
@@ -828,7 +843,8 @@ fn test_the_disk_fails_at_the_first_meeting() -> ! {
 }
 
 fn test_the_disk_fails() -> ! {
-  let w = world(1)
+  var w = world(1)
+  w = w.run(100)
   var e = w.servers[0]
   e.now = time.now_ms()
   e.store.file.close()
