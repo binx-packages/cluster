@@ -1,0 +1,314 @@
+/*
+  link.bx: how one server talks to another.
+
+  Each server connects to each of the others, and sends on the connection it
+  made. First both prove they know the team's key, without saying it:
+
+    1. the caller sends who it is, 32 random bytes and a fresh public key
+    2. the other answers with its own random bytes and a fresh secret that
+       only that public key's owner can open
+
+  each signed with the team's key (HMAC-SHA256) over everything said so far.
+  From that secret and the key comes one that is used for this connection
+  only, and everything after it is sealed with it (AES-256-GCM): whoever
+  listens in learns nothing, not even if the team's key leaks later, and a
+  changed, repeated or missing message ends the connection. The fresh keys
+  are ML-KEM-768: made to withstand quantum computers too.
+
+  A message that can't be sent now is dropped, never kept for later: the
+  servers repeat what matters.
+*/
+
+import crypto
+import net
+import time
+import wire
+
+let HELLO_MAX = 8_192 // bytes a stranger may send
+let VERSION = 1
+
+type Link {
+  team: String
+  me: Int
+  key: Bytes
+  disk: Bytes
+  patience: Int = 3_000 // ms to connect, to write, and without hearing anything
+  max: Int = 268_435_456 // bytes in one message
+}
+
+// A connection, and what was read from it but not used yet.
+private type Line {
+  conn: net.Conn
+  have: Bytes
+}
+
+private type Frame {
+  line: Line
+  data: Bytes
+}
+
+// ================================================================ frames
+
+private fn four(n: Int) -> Bytes {
+  let b: List[Byte] = [n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]
+  b.to_bytes()
+}
+
+// Bytes with their length in front, as they go over the connection.
+private fn framed(data: Bytes) -> Bytes {
+  four(data.len()) + data
+}
+
+// The next `n` bytes. Each piece has `patience` ms to come, and all of
+// them until `end` (on the stopwatch).
+private fn take(line: Line, n: Int, patience: Int, end: Int) -> Frame! {
+  if line.have.len() >= n {
+    return Frame(Line(line.conn, line.have.slice(n, line.have.len())), line.have.slice(0, n))
+  }
+  var all: List[Byte] = []
+  all.append(line.have)
+  while all.len() < n {
+    let left = end - time.now_ms()
+    if left <= 0 {
+      return Unavailable("it took too long")
+    }
+    match line.conn.read_bytes_within(left < patience ? left : patience)? {
+      some(piece) -> all.append(piece)
+      none -> {
+        return Unavailable("the connection was closed")
+      }
+    }
+  }
+  let b = all.to_bytes()
+  Frame(Line(line.conn, b.slice(n, b.len())), b.slice(0, n))
+}
+
+private fn read_frame(line: Line, max: Int, patience: Int, end: Int) -> Frame! {
+  let size = take(line, 4, patience, end)
+  let n = size.data.uint32_be(0)
+  if n > max {
+    return Invalid("a message of {n} bytes is more than the {max} allowed")
+  }
+  take(size.line, n, patience, end)
+}
+
+// ================================================================ the first words
+
+// The key of one connection, from the team's key and the fresh secret.
+private fn session_key(key: Bytes, secret: Bytes, said: Bytes) -> Bytes {
+  crypto.hmac_sha256(key, "connection".to_bytes() + secret + crypto.sha256(said))
+}
+
+private fn signed(key: Bytes, step: String, said: Bytes) -> Bytes {
+  crypto.hmac_sha256(key, step.to_bytes() + said)
+}
+
+private fn nonce(n: Int) -> Bytes {
+  four(0) + four(n >> 32) + four(n & 4_294_967_295)
+}
+
+// Splits what was said from its signature, once it's checked.
+private fn checked(key: Bytes, step: String, before: Bytes, data: Bytes) -> Bytes! {
+  let n = data.len() - 32
+  if n < 0 or not crypto.equal(signed(key, step, before + data.slice(0, n)), data.slice(n, data.len())) {
+    return Unauthorized("it doesn't have this team's key")
+  }
+  data.slice(0, n)
+}
+
+// What a connection was agreed on.
+private type Agreed {
+  line: Line
+  who: Int
+  disk: Bytes // the other server's folder
+  key: Bytes
+}
+
+// From the caller's side.
+private fn call(l: Link, conn: net.Conn, to: Int) -> Agreed! {
+  let seed = crypto.random_bytes(64)
+  var w = wire.Writer()
+  w.int(VERSION)
+  w.text(l.team)
+  w.int(l.me)
+  w.int(to)
+  w.bytes(l.disk)
+  w.bytes(crypto.random_bytes(32))
+  w.bytes(crypto.mlkem768_public_key(seed))
+  let hello = w.done()
+  let said = hello + signed(l.key, "caller", hello)
+  let _ = conn.write_bytes_within(framed(said), l.patience)
+
+  let got = read_frame(Line(conn, "".to_bytes()), HELLO_MAX, l.patience, time.now_ms() + l.patience)
+  var r = wire.reader(checked(l.key, "called", said, got.data))
+  r.bytes()
+  let disk = r.b
+  r.bytes()
+  let secret = crypto.mlkem768_decapsulate(seed, r.b)
+  Agreed(got.line, to, disk, session_key(l.key, secret, said + got.data))
+}
+
+// From the other side.
+private fn answer(l: Link, conn: net.Conn) -> Agreed! {
+  let got = read_frame(Line(conn, "".to_bytes()), HELLO_MAX, l.patience, time.now_ms() + l.patience)
+  var r = wire.reader(checked(l.key, "caller", "".to_bytes(), got.data))
+  r.int()
+  if r.n != VERSION {
+    return Invalid("it speaks version {r.n} of the servers' language, and this one {VERSION}: update the older one")
+  }
+  r.bytes()
+  let team = r.text()
+  r.int()
+  let from = r.n
+  r.int()
+  if team != l.team or r.n != l.me or from == l.me {
+    return Invalid("server {from} of {team} takes this one for its server {r.n}, but it's server {l.me} of {l.team}: give every server the same list")
+  }
+  r.bytes()
+  let disk = r.b
+  r.bytes()
+  r.bytes()
+  let sent = crypto.mlkem768_encapsulate(r.b)
+  var w = wire.Writer()
+  w.bytes(l.disk)
+  w.bytes(sent.ciphertext)
+  w.bytes(crypto.random_bytes(32))
+  let hello = w.done()
+  let said = hello + signed(l.key, "called", got.data + hello)
+  let _ = conn.write_bytes_within(framed(said), l.patience)
+  Agreed(got.line, from, disk, session_key(l.key, sent.secret, got.data + said))
+}
+
+// ================================================================ calling
+
+// Sends server `to` what comes in `mail`, for as long as `mail` is open.
+// `met` says whether this is the server it should be (its number and its
+// folder), and `trouble` hears why there's no connection.
+fn send(l: Link, to: Int, address: String, mail: Channel[Bytes], met: fn(Int, Bytes) -> Bool, trouble: fn(Int, String)) {
+  var pause = 50
+  while true {
+    let ok = one_call(l, to, address, mail, met) catch e {
+      trouble(to, e.message)
+      false
+    }
+    if ok {
+      return
+    }
+    // Nobody waits for old messages.
+    let end = time.now_ms() + pause
+    while time.now_ms() < end {
+      match mail.receive_within(end - time.now_ms()) {
+        Closed -> {
+          return
+        }
+        _ -> {}
+      }
+    }
+    pause = pause * 2 < l.patience ? pause * 2 : l.patience
+  }
+}
+
+// true: there's nothing more to send, ever.
+private fn one_call(l: Link, to: Int, address: String, mail: Channel[Bytes], met: fn(Int, Bytes) -> Bool) -> Bool! {
+  let at = split(address)
+  let conn = net.connect_within(at.host, at.port, l.patience)
+  let over = talk(l, conn, to, mail, met) catch e {
+    conn.close()
+    return e
+  }
+  conn.close()
+  over
+}
+
+private fn talk(l: Link, conn: net.Conn, to: Int, mail: Channel[Bytes], met: fn(Int, Bytes) -> Bool) -> Bool! {
+  let a = call(l, conn, to)
+  if not met(a.who, a.disk) {
+    return Conflict("it has another folder than before")
+  }
+  // An empty message first, so that the other side knows this one is really
+  // here, and one whenever there's nothing to say for a while.
+  var data = "".to_bytes()
+  var n = 0
+  while true {
+    n += 1
+    let sealed = crypto.aes256_gcm_seal(a.key, nonce(n), data, "".to_bytes())
+    let _ = conn.write_bytes_within(framed(sealed), l.patience)
+    data = match mail.receive_within(l.patience / 3) {
+      Message(m) -> m
+      TimedOut -> "".to_bytes()
+      Closed -> {
+        return true
+      }
+    }
+  }
+}
+
+type Address {
+  host: String
+  port: Int
+}
+
+// "10.0.0.1:7400", "shop-1.local:7400" or "[::1]:7400".
+fn split(address: String) -> Address! {
+  var at = -1
+  for i in 0..address.len() {
+    if address.byte(i) == 58 {
+      at = i
+    }
+  }
+  let port = at < 1 ? 0 : address.slice(at + 1, address.len()).to_int() ?? 0
+  if port < 1 or port > 65_535 {
+    return Invalid("\"{address}\" isn't a server's address: write \"10.0.0.1:7400\"")
+  }
+  let host = address.slice(0, at)
+  let bare = host.starts_with("[") and host.ends_with("]")
+  Address(bare ? host.slice(1, host.len() - 1) : host, port)
+}
+
+// ================================================================ being called
+
+// Takes the others' connections, and gives each message to `got`.
+fn accept(l: Link, listener: net.Listener, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes), trouble: fn(Int, String)) {
+  while true {
+    match listener.accept() {
+      some(conn) -> {
+        spawn hear(l, conn, met, got, trouble)
+      }
+      none -> {
+        return
+      }
+    }
+  }
+}
+
+private fn hear(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes), trouble: fn(Int, String)) {
+  listen(l, conn, met, got) catch e {
+    trouble(-1, e.message)
+  }
+  conn.close()
+}
+
+private fn listen(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes)) -> ! {
+  let a = answer(l, conn)
+  var line = a.line
+  var n = 0
+  while true {
+    n += 1
+    let f = read_frame(line, l.max + 16, l.patience, time.now_ms() + 86_400_000)
+    line = f.line
+    match crypto.aes256_gcm_open(a.key, nonce(n), f.data, "".to_bytes()) {
+      some(data) -> {
+        // Only now is it sure that the hello wasn't an old one, sent again.
+        if n == 1 and not met(a.who, a.disk) {
+          return Conflict("it has another folder than before")
+        }
+        if data.len() > 0 {
+          got(a.who, data)
+        }
+      }
+      none -> {
+        return Unauthorized("a message wasn't sealed with this connection's key")
+      }
+    }
+  }
+}

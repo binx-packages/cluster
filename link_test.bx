@@ -1,0 +1,240 @@
+import crypto
+import link
+import net
+import time
+import wire
+
+fn b(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+fn settings(me: Int) -> link.Link {
+  var l = link.Link(team: "shop", me: me, key: b("the key of these tests"), disk: b("disk {me}"))
+  l.patience = 600
+  l
+}
+
+type Heard {
+  port: Int
+  got: Channel[String]
+  met: Channel[String]
+  trouble: Channel[String]
+  listener: net.Listener
+}
+
+// Server `l.me`, listening on a free port.
+fn hearing(l: link.Link, welcome: Bool) -> Heard! {
+  let listener = net.listen(0) ?? net.Listener(-1, 0)
+  let h = Heard(listener.port, channel(), channel(), channel(), listener)
+  let got = h.got
+  let met = h.met
+  let trouble = h.trouble
+  spawn link.accept(l, listener, fn(who, disk) => meet(met, who, disk, welcome), fn(who, data) => got.send("{who}: {data.to_string() ?? "?"}"), fn(who, why) => trouble.send("{who}: {why}"))
+  h
+}
+
+fn meet(met: Channel[String], who: Int, disk: Bytes, welcome: Bool) -> Bool {
+  met.send("{who} {disk.to_string() ?? "?"}")
+  welcome
+}
+
+fn next(ch: Channel[String]) -> String {
+  ch.receive_within(5_000).value() ?? "(nothing)"
+}
+
+type Calling {
+  mail: Channel[Bytes]
+  met: Channel[String]
+  trouble: Channel[String]
+}
+
+fn calling(l: link.Link, to: Int, address: String, welcome: Bool) -> Calling {
+  let c = Calling(channel(), channel(), channel())
+  let mail = c.mail
+  let met = c.met
+  let trouble = c.trouble
+  spawn link.send(l, to, address, mail, fn(who, disk) => meet(met, who, disk, welcome), fn(who, why) => trouble.send("{who}: {why}"))
+  c
+}
+
+fn test_messages_arrive_in_order() -> ! {
+  let h = hearing(settings(1), true)
+  let c = calling(settings(0), 1, "127.0.0.1:{h.port}", true)
+  assert_eq(next(c.met), "1 disk 1")
+  assert_eq(next(h.met), "0 disk 0")
+  for i in 0..200 {
+    c.mail.send(b("order {i}"))
+  }
+  for i in 0..200 {
+    assert_eq(next(h.got), "0: order {i}")
+  }
+
+  // Nothing to say for longer than either side has patience: still there.
+  time.sleep(1_500)
+  c.mail.send(b("still here"))
+  assert_eq(next(h.got), "0: still here")
+  assert_eq(h.trouble.receive_within(0).value() ?? "none", "none")
+
+  // Big ones too.
+  c.mail.send(b("latte ".repeat(100_000)))
+  assert_eq(next(h.got).len(), 600_003)
+  c.mail.close()
+  assert_eq(next(h.trouble), "-1: the connection was closed")
+  h.listener.close_listener()
+}
+
+fn test_who_isnt_welcome() -> ! {
+  let h = hearing(settings(1), false)
+  let c = calling(settings(0), 1, "127.0.0.1:{h.port}", true)
+  assert_eq(next(h.trouble), "-1: it has another folder than before")
+  c.mail.close()
+  h.listener.close_listener()
+
+  let other = hearing(settings(1), true)
+  let d = calling(settings(0), 1, "127.0.0.1:{other.port}", false)
+  assert_eq(next(d.trouble), "1: it has another folder than before")
+  d.mail.close()
+  other.listener.close_listener()
+}
+
+// It keeps trying, and forgets what it couldn't send meanwhile.
+fn test_a_server_that_isnt_there_yet() -> ! {
+  let free = net.listen(0) ?? net.Listener(-1, 0)
+  let port = free.port
+  free.close_listener()
+  let c = calling(settings(0), 1, "127.0.0.1:{port}", true)
+  c.mail.send(b("too early"))
+  assert(next(c.trouble).starts_with("1: "))
+  let _ = next(c.trouble)
+  let listener = net.listen_on("127.0.0.1", port)
+  let got: Channel[String] = channel()
+  spawn link.accept(settings(1), listener, fn(_who, _disk) => true, fn(_who, data) => got.send(data.to_string() ?? "?"), fn(_who, _why) => got.send("trouble"))
+  assert_eq(next(c.met), "1 disk 1")
+  c.mail.send(b("in time"))
+  assert_eq(next(got), "in time")
+  c.mail.close()
+  listener.close_listener()
+
+  // The mail ends while nobody is there.
+  let d = calling(settings(0), 1, "127.0.0.1:{port}", true)
+  let _ = next(d.trouble)
+  d.mail.close()
+}
+
+fn test_another_key_team_or_place() -> ! {
+  let h = hearing(settings(1), true)
+  let at = "127.0.0.1:{h.port}"
+  var wrong = settings(0)
+  wrong.key = b("another key")
+  let a = calling(wrong, 1, at, true)
+  assert_eq(next(h.trouble), "-1: it doesn't have this team's key")
+  assert_eq(next(a.trouble), "1: the connection was closed")
+  a.mail.close()
+
+  var other = settings(0)
+  other.team = "bank"
+  let c = calling(other, 1, at, true)
+  assert_eq(next(h.trouble), "-1: server 0 of bank takes this one for its server 1, but it's server 1 of shop: give every server the same list")
+  c.mail.close()
+
+  let d = calling(settings(0), 2, at, true)
+  assert_eq(next(h.trouble), "-1: server 0 of shop takes this one for its server 2, but it's server 1 of shop: give every server the same list")
+  d.mail.close()
+
+  let e = calling(settings(1), 1, at, true)
+  assert(next(h.trouble).contains("server 1 of shop takes this one"))
+  e.mail.close()
+  h.listener.close_listener()
+}
+
+// ================================================================ attacks
+
+fn signed_hello(version: Int) -> Bytes! {
+  var w = wire.Writer()
+  w.int(version)
+  w.text("shop")
+  w.int(0)
+  w.int(1)
+  w.bytes(b("disk 0"))
+  w.bytes(crypto.random_bytes(32))
+  w.bytes(crypto.mlkem768_public_key(crypto.random_bytes(64)))
+  let hello = w.done()
+  hello + crypto.hmac_sha256(settings(0).key, b("caller") + hello)
+}
+
+fn framed(data: Bytes) -> Bytes {
+  let n = data.len()
+  let size: List[Byte] = [n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]
+  size.to_bytes() + data
+}
+
+fn attack(h: Heard, data: Bytes, more: Bytes) -> String! {
+  let conn = net.connect("127.0.0.1", h.port)
+  let _ = conn.write_bytes_within(data, 1_000)
+  if more.len() > 0 {
+    let _ = conn.read_bytes_within(2_000) // its answer
+    let _ = conn.write_bytes_within(more, 1_000)
+  }
+  let said = next(h.trouble)
+  conn.close()
+  said
+}
+
+fn test_strangers() -> ! {
+  let h = hearing(settings(1), true)
+  let nothing = b("")
+  // Nothing, too much, rubbish, and a part.
+  assert_eq(attack(h, nothing, nothing), "-1: nothing arrived within 600 ms")
+  assert_eq(attack(h, b("GET / HTTP/1.1\r\n\r\n"), nothing), "-1: a message of 1195725856 bytes is more than the 8192 allowed")
+  assert_eq(attack(h, framed(b("hi")), nothing), "-1: it doesn't have this team's key")
+  assert_eq(attack(h, framed(b("x".repeat(500))), nothing), "-1: it doesn't have this team's key")
+
+  // Newer servers.
+  assert(attack(h, framed(signed_hello(2)), nothing).contains("update the older one"))
+
+  // One wrong byte anywhere in a real hello.
+  let hello = signed_hello(1)
+  for at in [0, 5, 40, 700, hello.len() - 1] {
+    var bad = hello.to_list()
+    bad[at] = bad[at] ^ 1
+    assert_eq(attack(h, framed(bad.to_bytes()), nothing), "-1: it doesn't have this team's key")
+  }
+
+  // A real hello sent again by someone who listened in: they can't seal
+  // anything, so nobody was met.
+  assert_eq(attack(h, framed(hello), framed(b("x".repeat(40)))), "-1: a message wasn't sealed with this connection's key")
+  assert_eq(h.met.receive_within(0).value() ?? "nobody", "nobody")
+
+  // A drop at a time never gets there.
+  let conn = net.connect("127.0.0.1", h.port)
+  let drip = framed(hello)
+  var said = ""
+  var i = 0
+  while said == "" and i < drip.len() {
+    let _ = conn.write_bytes_within(drip.slice(i, i + 1), 1_000) catch _ {
+      false
+    }
+    i += 1
+    said = h.trouble.receive_within(50).value() ?? ""
+  }
+  assert(said == "-1: it took too long" or said.starts_with("-1: nothing arrived within"), said)
+  let late = link.take(link.Line(conn, nothing), 4, 100, time.now_ms() - 1) catch e {
+    assert_eq(e.message, "it took too long")
+    link.Frame(link.Line(conn, nothing), nothing)
+  }
+  assert_eq(late.data.len(), 0)
+  conn.close()
+  h.listener.close_listener()
+}
+
+fn test_addresses() -> ! {
+  assert_eq(link.split("10.0.0.1:7400"), link.Address("10.0.0.1", 7_400))
+  assert_eq(link.split("shop-1.local:1"), link.Address("shop-1.local", 1))
+  assert_eq(link.split("[::1]:7400"), link.Address("::1", 7_400))
+  for bad in ["", "shop", ":7400", "shop:", "shop:0", "shop:65536", "shop:x"] {
+    match link.split(bad) {
+      ok(_) -> assert(false, bad)
+      err(e) -> assert_eq(e.message, "\"{bad}\" isn't a server's address: write \"10.0.0.1:7400\"")
+    }
+  }
+}
