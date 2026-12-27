@@ -805,6 +805,40 @@ fn test_taken_out_while_it_was_away() -> ! {
   }
 }
 
+// Two of three are gone for good, before and after a snapshot.
+fn test_a_team_that_is_rescued() -> ! {
+  for changes in [1, 40] {
+    var w = world(3)
+    w = w.run(4_000)
+    let who = w.other()
+    let me = w.leader()
+    for i in 0..changes {
+      w.put(me, "k{i}", "v", channel(1))
+      w = w.run(40)
+    }
+    w.lock(me, "till", channel(1))
+    w = w.run(1_000)
+    for i in 0..3 {
+      w.up[i] = false
+    }
+    engine.rescue(w.setup(who))
+    w = w.started(who)
+    w = w.run(3_000)
+    assert_eq(w.leader(), who)
+    assert_eq((w.servers[who].state.maps["carts"] ?? {}).len(), changes)
+    assert_eq(w.servers[who].state.locks.len(), 0)
+
+    w = w.another()
+    w = change(w, who, state.Added(address(3))).w.run(8_000)
+    assert(has(w, 3, "k0"))
+    assert_eq(w.servers[3].raft.voters, 1 << who | 1 << w.servers[3].me)
+  }
+  let w = world(1)
+  engine.rescue(w.setup(0)) catch e {
+    assert(e.message.ends_with("can't be rescued: 10.0.0.1:7400 isn't in the team it holds"))
+  }
+}
+
 // What a new server is told, cut short.
 fn test_half_a_list_teaches_nothing() -> ! {
   var w = world(3)

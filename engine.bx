@@ -1238,16 +1238,57 @@ fn start(s: Setup, connect: fn(String) -> Channel[Bytes], tell: fn(String)) -> E
   // The newest list of servers it has heard of, whether or not it counts
   // already: that's where to call.
   e.arranged = e.state.arranged
-  var newest = e.state
-  for i in 0..raft.log.len() {
-    newest.apply(raft.base + i + 1, raft.log[i].data)
-  }
+  let newest = all_changes(e.state, raft)
   if newest.servers.len() > 0 {
     e.arrange(newest.servers)
   } else {
     e.open(s.servers)
   }
   e
+}
+
+// Makes the team in this folder a team of one, with everything this server
+// knows: more than half of the others are gone, and won't come back.
+fn rescue(s: Setup) -> ! {
+  let kept = store.open(s.folder, "{s.own} of the team \"{s.team}\"")
+  var raft = kept.raft(agree.Raft(me: 0, size: 1, chance: 1))
+  var all = state.State()
+  match raft.snapshot {
+    some(data) -> {
+      all = state.restored(data)
+    }
+    none -> {}
+  }
+  // One entry more, that says who counts from now on.
+  raft.term += 1
+  raft.voted = -1
+  let me = all_changes(all, raft).place_of(s.own)
+  if me < 0 {
+    kept.close()
+    return Invalid("the folder \"{s.folder}\" can't be rescued: {s.own} isn't in the team it holds")
+  }
+  raft.log.push(agree.Entry(raft.term, nothing(), 1 << me))
+  all = all_changes(all, raft)
+  for i in 0..all.servers.len() {
+    if i != me {
+      all.servers[i] = state.Member("", nothing())
+    }
+  }
+  for id in all.sessions.keys() {
+    all.end(id)
+  }
+  raft.commit = raft.last()
+  raft.compact(raft.last(), all.snapshot())
+  let done = kept.keep(raft)
+  done.close()
+}
+
+private fn all_changes(from: state.State, raft: agree.Raft) -> state.State {
+  var all = from
+  for i in 0..raft.log.len() {
+    all.apply(raft.base + i + 1, raft.log[i].data)
+  }
+  all
 }
 
 // The server's life: until it's told to stop, or its disk fails.

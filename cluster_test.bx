@@ -181,6 +181,24 @@ fn test_changes_that_happen_together() -> ! {
   team.leave()
 }
 
+fn test_rescue() -> ! {
+  let old = cluster.team("rescued", ["127.0.0.1:27448"]).key(KEY).folder("{fs.temp_dir()}/rescued").lease(2_000)
+  let team = old.join()
+  let stock: cluster.SharedMap[String, Int] = team.map("stock")
+  stock.set("latte", 5)
+  // The second one never comes, but it's let in; it would count from its
+  // first day on.
+  team.add("127.0.0.1:27449")
+  team.leave()
+  old.rescue()
+  let again = old.join()
+  assert(again.ready(5_000))
+  let same: cluster.SharedMap[String, Int] = again.map("stock")
+  assert_eq(same.get("latte") ?? 0, 5)
+  assert_eq(again.status().servers.len(), 1)
+  again.leave()
+}
+
 fn failed(work: fn() -> !) -> String {
   work() catch e {
     return e.message

@@ -148,17 +148,7 @@ type Settings {
     let me = s.which()
     let listener = s.listener(me)
     let calls: Channel[Call] = channel()
-    let folder = s.at == "" ? "cluster/{s.name}-{me.replace(":", "-")}" : s.at
-    let server = engine.start(engine.Setup(
-      team: s.name,
-      own: me,
-      servers: s.servers,
-      folder: folder,
-      tick: s.tick_ms,
-      patience: s.patience,
-      lease: s.lease_ms,
-      keep: s.changes,
-    ), fn(to) => call(calls, to), s.tell) catch e {
+    let server = engine.start(s.setup(me), fn(to) => call(calls, to), s.tell) catch e {
       close(listener)
       return e
     }
@@ -175,6 +165,30 @@ type Settings {
     }
     spawn calling(team, l, calls)
     team
+  }
+
+  // When more than half of the servers are gone for good (their disks too),
+  // the others can't decide anything any more. This makes the server it runs
+  // on a team of its own, with all it knows; `team.add` then lets new ones
+  // in. Stop its program first, call this once, and never start the lost
+  // servers again with their old folders: changes only they knew are lost.
+  fn rescue(self) -> ! {
+    let s = self.filled()
+    s.check()?
+    engine.rescue(s.setup(s.which()))
+  }
+
+  private fn setup(self, me: String) -> engine.Setup {
+    engine.Setup(
+      team: self.name,
+      own: me,
+      servers: self.servers,
+      folder: self.at == "" ? "cluster/{self.name}-{me.replace(":", "-")}" : self.at,
+      tick: self.tick_ms,
+      patience: self.patience,
+      lease: self.lease_ms,
+      keep: self.changes,
+    )
   }
 
   // One server without a key works alone: on a developer's computer.
