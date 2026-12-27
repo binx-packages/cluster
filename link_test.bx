@@ -29,13 +29,20 @@ fn hearing(l: link.Link, welcome: Bool) -> Heard! {
   let got = h.got
   let met = h.met
   let trouble = h.trouble
-  spawn link.accept(l, listener, fn(who, disk) => meet(met, who, disk, welcome), fn(who, data) => got.send("{who}: {data.to_string() ?? "?"}"), fn(who, why) => trouble.send("{who}: {why}"))
+  spawn link.accept(l, listener, fn(who, disk) => meet(met, who, disk, welcome), fn(who, data) => note(got, "{who}: ", data), fn(who, why) => trouble.send("{who}: {why}"))
   h
 }
 
 fn meet(met: Channel[String], who: Int, disk: Bytes, welcome: Bool) -> Bool {
   met.send("{who} {disk.to_string() ?? "?"}")
   welcome
+}
+
+// Signs of life are empty.
+fn note(got: Channel[String], from: String, data: Bytes) {
+  if data.len() > 0 {
+    got.send("{from}{data.to_string() ?? "?"}")
+  }
 }
 
 fn next(ch: Channel[String]) -> String {
@@ -108,7 +115,7 @@ fn test_a_server_that_isnt_there_yet() -> ! {
   let _ = next(c.trouble)
   let listener = net.listen_on("127.0.0.1", port)
   let got: Channel[String] = channel()
-  spawn link.accept(settings(1), listener, fn(_who, _disk) => true, fn(_who, data) => got.send(data.to_string() ?? "?"), fn(_who, _why) => got.send("trouble"))
+  spawn link.accept(settings(1), listener, fn(_who, _disk) => true, fn(_who, data) => note(got, "", data), fn(_who, _why) => got.send("trouble"))
   assert_eq(next(c.met), "1 disk 1")
   c.mail.send(b("in time"))
   assert_eq(next(got), "in time")

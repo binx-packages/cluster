@@ -267,7 +267,8 @@ fn split(address: String) -> Address! {
 
 // ================================================================ being called
 
-// Takes the others' connections, and gives each message to `got`.
+// Takes the others' connections, and gives each message to `got`: an empty
+// one only says that the other server is there.
 fn accept(l: Link, listener: net.Listener, met: fn(Int, Bytes) -> Bool, got: fn(Int, Bytes), trouble: fn(Int, String)) {
   while true {
     match listener.accept() {
@@ -302,9 +303,7 @@ private fn listen(l: Link, conn: net.Conn, met: fn(Int, Bytes) -> Bool, got: fn(
         if n == 1 and not met(a.who, a.disk) {
           return Conflict("it has another folder than before")
         }
-        if data.len() > 0 {
-          got(a.who, data)
-        }
+        got(a.who, data)
       }
       none -> {
         return Unauthorized("a message wasn't sealed with this connection's key")

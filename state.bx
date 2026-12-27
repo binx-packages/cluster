@@ -79,12 +79,18 @@ type State {
   // What the last change did, for the server it happens on. Not part of
   // what servers share.
   answer: Answer = Answer(true)
+  session: Int = 0 // whose change it was, and which
+  number: Int = 0
+  renewed: Int = -1 // the server that has a new folder
   events: List[Event] = []
 
   // Entry number `index`.
   var fn apply(self, index: Int, data: Bytes) {
     self.applied = index
     self.answer = Answer(true, index)
+    self.session = 0
+    self.renewed = -1
+    self.events = []
     match read(data) {
       some(c) -> self.command(c)
       none -> {} // a new leader's empty entry
@@ -92,6 +98,8 @@ type State {
   }
 
   var fn command(self, c: Command) {
+    self.session = c.session
+    self.number = c.number
     match c.change {
       Opened(server) -> {
         self.open(c.session, server)
@@ -111,6 +119,7 @@ type State {
       Replaced(server, disk) -> {
         if server < self.disks.len() {
           self.disks[server] = disk
+          self.renewed = server
         }
         return
       }

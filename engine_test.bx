@@ -1,0 +1,305 @@
+/*
+  Several servers in one test, one step after another, on a clock the test
+  moves: links are cut, servers crash, stand still and lose their disks.
+*/
+
+import engine
+import fs
+import state
+import crypto
+
+let STEP = 20 // ms between two turns
+
+type World {
+  now: Int
+  folders: List[String]
+  servers: List[engine.Engine]
+  mails: List[List[Channel[Bytes]]]
+  up: List[Bool]
+  cut: List[Bool] // nobody hears it, and it hears nobody
+  linked: List[List[Bool]]
+  ticks: List[Int]
+
+  fn setup(self, i: Int) -> engine.Setup {
+    var names: List[String] = []
+    for k in 0..self.folders.len() {
+      names.push("10.0.0.{k + 1}:7400")
+    }
+    var s = engine.Setup(team: "shop", me: i, servers: names, key: "key".to_bytes(), folder: self.folders[i])
+    s.tick = 100
+    s.lease = 2_000
+    s.keep = 30
+    s
+  }
+
+  fn started(self, i: Int) -> World! {
+    var w = self
+    let e = engine.start(w.setup(i), w.mails[i])
+    w.servers[i] = e
+    w.servers[i].now = w.now
+    w.up[i] = true
+    w.ticks[i] = w.now
+    w
+  }
+
+  fn talks(self, a: Int, b: Int) -> Bool {
+    self.up[a] and self.up[b] and not self.cut[a] and not self.cut[b]
+  }
+
+  // Everything for `ms` milliseconds.
+  fn run(self, ms: Int) -> World! {
+    var w = self
+    for _ in 0..ms / STEP {
+      w.now += STEP
+      for i in 0..w.servers.len() {
+        if w.up[i] {
+          w = w.turn(i)
+        }
+      }
+    }
+    w
+  }
+
+  // One server's turn, as `engine.run` does it.
+  fn turn(self, me: Int) -> World! {
+    var w = self
+    w.servers[me].now = w.now
+    for other in 0..w.servers.len() {
+      if other != me {
+        w.link(other, me)
+        while true {
+          match w.mails[other][me].receive_within(0) {
+            Message(data) -> {
+              if w.linked[other][me] {
+                w.tell(me, engine.Heard(other, data))
+              }
+            }
+            _ -> {
+              break
+            }
+          }
+        }
+      }
+    }
+    var e = w.servers[me]
+    if w.now - w.ticks[me] >= 100 {
+      w.ticks[me] = w.now
+      e.tick()
+    }
+    let met = e.meet()
+    e.store = met
+    e.before()
+    let kept = e.store.keep(e.raft)
+    e.store = kept
+    e.after()
+    w.servers[me] = e
+    w
+  }
+
+  var fn tell(self, i: Int, what: engine.Event) {
+    var e = self.servers[i]
+    e.take(what)
+    self.servers[i] = e
+  }
+
+  // `from` calls `to`: each looks at the other's folder first, and what was
+  // sent before is lost.
+  var fn link(self, from: Int, to: Int) {
+    if not self.talks(from, to) {
+      self.linked[from][to] = false
+    } else if not self.linked[from][to] {
+      let a: Channel[Bool] = channel(1)
+      let b: Channel[Bool] = channel(1)
+      self.tell(from, engine.Met(to, self.servers[to].store.disk, false, a))
+      if self.servers[from].welcome(engine.Meeting(to, self.servers[to].store.disk, false, a)) {
+        self.tell(to, engine.Met(from, self.servers[from].store.disk, true, b))
+        self.linked[from][to] = self.servers[to].welcome(engine.Meeting(from, self.servers[from].store.disk, true, b))
+      }
+    } else {
+      self.tell(to, engine.Heard(from, "".to_bytes()))
+    }
+  }
+
+  fn leader(self) -> Int {
+    var found = -1
+    for i in 0..self.servers.len() {
+      if self.up[i] and not self.cut[i] and self.servers[i].status().ready and self.servers[i].status().servers[i].leads {
+        found = i
+      }
+    }
+    found
+  }
+
+  // A follower of the leader.
+  fn other(self) -> Int {
+    self.leader() == 0 ? 1 : 0
+  }
+
+  var fn put(self, i: Int, key: String, value: String, answer: Channel[state.Answer!]) {
+    self.tell(i, engine.Change(state.Put("carts", key, value.to_bytes(), 0, 0), self.now + 3_000, answer))
+  }
+
+  var fn lock(self, i: Int, name: String, answer: Channel[engine.Held!]) {
+    self.tell(i, engine.Lock(name, self.now + 20_000, answer))
+  }
+
+  var fn look(self, i: Int, key: String, latest: Bool, answer: Channel[Map[String, state.Item]!]) {
+    self.tell(i, engine.Look("carts", key, false, latest, self.now + 3_000, answer))
+  }
+}
+
+fn world(n: Int) -> World! {
+  let base = fs.temp_dir()
+  var w = World(now: 1_000_000, folders: [], servers: [], mails: [], up: [], cut: [], linked: [], ticks: [])
+  for i in 0..n {
+    w.folders.push("{base}/{crypto.random_bytes(6).hex()}-{i}")
+    var out: List[Channel[Bytes]] = []
+    for _ in 0..n {
+      out.push(channel())
+    }
+    w.mails.push(out)
+    w.linked.push(List.filled(n, false))
+    w.up.push(false)
+    w.cut.push(false)
+    w.ticks.push(0)
+  }
+  for i in 0..n {
+    w.servers.push(engine.start(w.setup(i), w.mails[i]))
+    w.servers[i].now = w.now
+    w.up[i] = true
+  }
+  w
+}
+
+fn answer(ch: Channel[state.Answer!]) -> String {
+  match ch.receive_within(0) {
+    Message(a) -> match a {
+      ok(x) -> x.ok ? "ok" : "refused"
+      err(e) -> e.message
+    }
+    _ -> "waiting"
+  }
+}
+
+fn seen(ch: Channel[Map[String, state.Item]!], key: String) -> String {
+  match ch.receive_within(0) {
+    Message(a) -> match a {
+      ok(m) -> match m[key] {
+        some(i) -> i.value.to_string() ?? "?"
+        none -> "nothing"
+      }
+      err(e) -> e.message
+    }
+    _ -> "waiting"
+  }
+}
+
+fn token(ch: Channel[engine.Held!]) -> Int {
+  match ch.receive_within(0) {
+    Message(a) -> match a {
+      ok(h) -> h.token
+      err(_) -> -1
+    }
+    _ -> 0
+  }
+}
+
+// ================================================================ the tests
+
+fn test_a_change_reaches_everyone() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  assert(w.leader() >= 0, "no leader")
+  for i in 0..3 {
+    let done: Channel[state.Answer!] = channel(1)
+    w.put(i, "ana", "latte {i}", done)
+    w = w.run(400)
+    assert_eq(answer(done), "ok")
+    for k in 0..3 {
+      let latest: Channel[Map[String, state.Item]!] = channel(1)
+      let nearby: Channel[Map[String, state.Item]!] = channel(1)
+      w.look(k, "ana", true, latest)
+      w.look(k, "ana", false, nearby)
+      w = w.run(400)
+      assert_eq(seen(latest, "ana"), "latte {i}")
+      assert_eq(seen(nearby, "ana"), "latte {i}")
+    }
+  }
+}
+
+fn test_the_leader_crashes() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let old = w.leader()
+  let done: Channel[state.Answer!] = channel(1)
+  w.put(old, "ana", "latte", done)
+  w = w.run(400)
+  assert_eq(answer(done), "ok")
+  w.up[old] = false
+  w = w.run(4_000)
+  let new = w.leader()
+  assert(new >= 0 and new != old, "leader {new}")
+  let found: Channel[Map[String, state.Item]!] = channel(1)
+  w.look(new, "ana", true, found)
+  w = w.run(400)
+  assert_eq(seen(found, "ana"), "latte")
+  w = w.started(old)
+  w = w.run(4_000)
+  let again: Channel[Map[String, state.Item]!] = channel(1)
+  w.look(old, "ana", true, again)
+  w = w.run(400)
+  assert_eq(seen(again, "ana"), "latte")
+}
+
+fn test_too_few_servers_say_so() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let me = w.leader()
+  for i in 0..3 {
+    w.cut[i] = i != me
+  }
+  let done: Channel[state.Answer!] = channel(1)
+  let found: Channel[Map[String, state.Item]!] = channel(1)
+  w.put(me, "ana", "latte", done)
+  w.look(me, "ana", true, found)
+  w = w.run(5_000)
+  assert_eq(answer(done), "no answer from the team in time: 1 of its 3 servers are there, and it needs 2. The change was sent, and may still happen")
+  assert_eq(seen(found, "ana"), "no answer from the team in time: 1 of its 3 servers are there, and it needs 2")
+}
+
+fn test_a_lock_moves_only_after_its_holder_gave_it_up() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let a = w.other()
+  let b = 3 - a - w.leader()
+  let first: Channel[engine.Held!] = channel(1)
+  let second: Channel[engine.Held!] = channel(1)
+  w.lock(a, "order-17", first)
+  w = w.run(600)
+  let mine = first.receive_within(0).value() ?? engine.Held(0, 0, channel(1))
+  assert(mine.token > 0)
+  w.lock(b, "order-17", second)
+  w = w.run(600)
+  assert_eq(token(second), 0)
+
+  // Its server is cut off: it hears that the lock is lost before anyone
+  // else gets it.
+  w.cut[a] = true
+  var lost = -1
+  var given = -1
+  var next = 0
+  for i in 0..400 {
+    w = w.run(STEP)
+    if lost < 0 and (mine.lost.receive_within(0).value() ?? false) {
+      lost = i
+    }
+    if given < 0 {
+      next = token(second)
+      if next > 0 {
+        given = i
+      }
+    }
+  }
+  assert(lost >= 0 and given > lost, "lost at {lost}, given at {given}")
+  assert(next > mine.token)
+}
