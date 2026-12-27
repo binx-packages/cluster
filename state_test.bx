@@ -137,29 +137,85 @@ fn test_a_server_that_starts_again() {
   assert_eq(t.s.server_of(7), -1)
 }
 
+fn team(disks: List[String]) -> List[state.Member] {
+  var all: List[state.Member] = []
+  for d in disks {
+    all.push(state.Member("10.0.0.{all.len() + 1}:7400", b(d)))
+  }
+  all
+}
+
 fn test_the_folders() {
   var t = Try()
   t.say(0, 0, 0, state.Replaced(1, b("too early")))
-  t.say(0, 0, 0, state.Formed([b("a"), b("b"), b("c")]))
-  t.say(0, 0, 0, state.Formed([b("x"), b("y"), b("z")]))
-  assert_eq(t.s.disks, [b("a"), b("b"), b("c")])
+  t.say(0, 0, 0, state.Gone(1))
+  t.say(0, 0, 0, state.Formed(team(["a", "b", "c"])))
+  t.say(0, 0, 0, state.Formed(team(["x", "y", "z"])))
+  assert_eq(t.s.servers, team(["a", "b", "c"]))
   t.say(0, 0, 0, state.Replaced(1, b("new")))
-  assert_eq(t.s.disks, [b("a"), b("new"), b("c")])
+  assert_eq(t.s.servers, team(["a", "new", "c"]))
+}
+
+fn test_servers_come_and_go() {
+  var t = Try()
+  t.say(0, 0, 0, state.Formed(team(["a", "b"])))
+  t.say(7, 0, 0, state.Opened(0))
+  t.say(8, 0, 0, state.Opened(1))
+  t.say(8, 1, 1, state.Queued("till"))
+  t.say(7, 1, 1, state.Added("10.0.0.3:7400"))
+  assert(t.s.answer.ok)
+  t.say(7, 2, 2, state.Added("10.0.0.3:7400"))
+  assert(t.s.answer.ok)
+  assert_eq(t.s.servers, team(["a", "b", ""]))
+
+  // It goes in two steps: it stops counting, then it's out, and its locks
+  // with it. Not before it was asked to.
+  t.say(0, 0, 0, state.Gone(1))
+  assert_eq(t.s.servers, team(["a", "b", ""]))
+  t.say(7, 3, 3, state.Leaving("10.0.0.2:7400"))
+  assert(t.s.answer.ok and t.s.servers[1].leaving)
+  t.say(7, 4, 4, state.Added("10.0.0.2:7400"))
+  assert(not t.s.answer.ok)
+  assert(t.s.locks.has("till"))
+  t.say(0, 0, 0, state.Gone(1))
+  assert_eq(t.s.renewed, 1)
+  assert(not t.s.locks.has("till"))
+  assert_eq(t.s.place_of("10.0.0.2:7400"), -1)
+  t.say(0, 0, 0, state.Replaced(1, b("nobody")))
+  assert_eq(t.s.servers[1].disk, b(""))
+
+  // The free place is taken first, and one always stays.
+  t.say(7, 5, 5, state.Added("10.0.0.9:7400"))
+  assert_eq(t.s.place_of("10.0.0.9:7400"), 1)
+  t.say(7, 6, 6, state.Leaving("10.0.0.7:7400"))
+  assert(t.s.answer.ok) // it isn't there
+  t.say(7, 7, 7, state.Leaving("10.0.0.9:7400"))
+  t.say(7, 8, 8, state.Leaving("10.0.0.3:7400"))
+  t.say(7, 9, 9, state.Leaving("10.0.0.1:7400"))
+  assert(not t.s.answer.ok)
+  for i in 0..60 {
+    t.say(7, 10 + i, 10 + i, state.Added("10.0.1.{i}:7400"))
+  }
+  assert_eq(t.s.servers.len(), 60)
+  assert(not t.s.answer.ok)
 }
 
 fn random_change() -> state.Change {
   let map = "m{math.random_int(1, 3)}"
   let key = "k{math.random_int(1, 4)}"
   let was = math.random_int(0, 2) == 0 ? math.random_int(1, 60) : 0
-  match math.random_int(1, 12) {
+  match math.random_int(1, 15) {
     1 -> state.Opened(math.random_int(0, 2))
     2 -> state.Ended
     3 -> state.Removed(map, key, was)
     4 -> state.Queued("l{math.random_int(1, 2)}")
     5 -> state.Queued("l1")
     6 -> state.Left("l{math.random_int(1, 2)}", math.random_int(0, 40))
-    7 -> state.Formed([b("a"), b("b"), b("c")])
+    7 -> state.Formed(team(["a", "b", "c"]))
     8 -> state.Replaced(math.random_int(0, 2), b("d{math.random_int(1, 9)}"))
+    9 -> state.Added("10.0.0.{math.random_int(1, 5)}:7400")
+    10 -> state.Leaving("10.0.0.{math.random_int(1, 5)}:7400")
+    11 -> state.Gone(math.random_int(0, 3))
     _ -> state.Put(map, key, b("v{math.random_int(1, 1000)}"), was, math.random_int(0, 1) * 1_000)
   }
 }
@@ -169,7 +225,7 @@ fn equal(a: state.State, c: state.State) {
   assert_eq(c.maps, a.maps)
   assert_eq(c.locks, a.locks)
   assert_eq(c.sessions, a.sessions)
-  assert_eq(c.disks, a.disks)
+  assert_eq(c.servers, a.servers)
 }
 
 // At any moment, a server that starts from a snapshot goes on as the others.
@@ -220,7 +276,7 @@ fn test_commands_as_bytes() {
     }
     assert(not is_command(data + b("x")))
   }
-  assert(not is_command(Bytes.from_list([1, 1, 1, 9]) ?? b("")))
+  assert(not is_command(Bytes.from_list([1, 1, 1, 99]) ?? b("")))
   var s = state.State()
   s.apply(1, b(""))
   assert_eq(s.applied, 1)

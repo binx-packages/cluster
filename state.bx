@@ -14,6 +14,8 @@
 
 import wire
 
+let MOST = 60 // servers in one team
+
 enum Change {
   // A server started, on this folder. Its earlier session is over.
   Opened(server: Int)
@@ -26,9 +28,21 @@ enum Change {
   // In line for a lock, and out of it again (or no longer holding it).
   Queued(lock: String)
   Left(lock: String, number: Int)
-  // The servers' folders, once all have met; and one that came back empty.
-  Formed(disks: List[Bytes])
+  // The servers, once all have met; and one whose folder is a new one.
+  Formed(servers: List[Member])
   Replaced(server: Int, disk: Bytes)
+  // A server that comes, one that should go, and one that's out.
+  Added(address: String)
+  Leaving(address: String)
+  Gone(server: Int)
+}
+
+// A server of the team. Its place in the list stays the same; an empty
+// address is a free place.
+type Member {
+  address: String
+  disk: Bytes // its folder's name; empty: it was never here
+  leaving: Bool = false
 }
 
 type Command {
@@ -74,7 +88,7 @@ type State {
   maps: Map[String, Map[String, Item]] = {}
   locks: Map[String, List[Place]] = {}
   sessions: Map[Int, Session] = {}
-  disks: List[Bytes] = []
+  servers: List[Member] = [] // empty: they haven't all met yet
 
   // What the last change did, for the server it happens on. Not part of
   // what servers share.
@@ -109,17 +123,29 @@ type State {
         self.end(c.session)
         return
       }
-      Formed(disks) -> {
+      Formed(servers) -> {
         // Two leaders in a row may both have said it.
-        if self.disks.len() == 0 {
-          self.disks = disks
+        if self.servers.len() == 0 {
+          self.servers = servers
         }
         return
       }
       Replaced(server, disk) -> {
-        if server < self.disks.len() {
-          self.disks[server] = disk
+        if server < self.servers.len() and self.servers[server].address != "" {
+          self.servers[server].disk = disk
           self.renewed = server
+        }
+        return
+      }
+      Gone(server) -> {
+        if server < self.servers.len() and self.servers[server].leaving {
+          self.servers[server] = Member("", "".to_bytes())
+          self.renewed = server
+          for id in self.sessions.keys() {
+            if self.server_of(id) == server {
+              self.end(id)
+            }
+          }
         }
         return
       }
@@ -150,6 +176,8 @@ type State {
       Removed(map, key, was) -> self.remove(map, key, was)
       Queued(lock) -> self.queue(lock, Place(c.session, c.number))
       Left(lock, number) -> self.leave(lock, c.session, number)
+      Added(address) -> self.add(address)
+      Leaving(address) -> self.see_off(address)
       _ -> {}
     }
     var s = known
@@ -285,6 +313,50 @@ type State {
     }
   }
 
+  // Its place in the team, or -1.
+  fn place_of(self, address: String) -> Int {
+    for i in 0..self.servers.len() {
+      if self.servers[i].address == address {
+        return i
+      }
+    }
+    -1
+  }
+
+  // Refused when there's no room, or while it's on its way out.
+  var fn add(self, address: String) {
+    let at = self.place_of(address)
+    if at >= 0 {
+      self.answer = Answer(not self.servers[at].leaving, self.applied)
+      return
+    }
+    let new = Member(address, "".to_bytes())
+    let free = self.place_of("")
+    if free >= 0 {
+      self.servers[free] = new
+    } else if self.servers.len() < MOST {
+      self.servers.push(new)
+    } else {
+      self.answer = Answer(false, self.applied)
+    }
+  }
+
+  // Refused for the last one that stays.
+  var fn see_off(self, address: String) {
+    let at = self.place_of(address)
+    var stay = 0
+    for m in self.servers {
+      if m.address != "" and not m.leaving and m.address != address {
+        stay += 1
+      }
+    }
+    if stay == 0 {
+      self.answer = Answer(false, self.applied)
+    } else if at >= 0 {
+      self.servers[at].leaving = true
+    }
+  }
+
   var fn end(self, session: Int) {
     self.sessions.remove(session)
     for lock in self.locks.keys() {
@@ -349,11 +421,7 @@ type State {
         none -> {}
       }
     }
-    w.int(self.disks.len())
-    for d in self.disks {
-      w.bytes(d)
-    }
-    w.done()
+    write_members(w, self.servers).done()
   }
 }
 
@@ -417,12 +485,42 @@ fn restored(data: Bytes) -> State {
     }
     s.sessions[id] = one
   }
+  s.servers = read_members(r).all
+  s
+}
+
+private fn write_members(to: wire.Writer, all: List[Member]) -> wire.Writer {
+  var w = to
+  w.int(all.len())
+  for m in all {
+    w.text(m.address)
+    w.bytes(m.disk)
+    w.bool(m.leaving)
+  }
+  w
+}
+
+private type Members {
+  all: List[Member]
+  rest: wire.Reader
+}
+
+private fn read_members(from: wire.Reader) -> Members {
+  var r = from
+  var all: List[Member] = []
   r.int()
   for _ in 0..r.n {
     r.bytes()
-    s.disks.push(r.b)
+    let address = r.text()
+    r.bytes()
+    let disk = r.b
+    r.int()
+    if r.bad {
+      return Members([], r)
+    }
+    all.push(Member(address, disk, r.n == 1))
   }
-  s
+  Members(all, r)
 }
 
 // ================================================================ commands as bytes
@@ -461,17 +559,26 @@ fn write(c: Command) -> Bytes {
       w.text(lock)
       w.int(number)
     }
-    Formed(disks) -> {
+    Formed(servers) -> {
       w.int(7)
-      w.int(disks.len())
-      for d in disks {
-        w.bytes(d)
-      }
+      w = write_members(w, servers)
     }
     Replaced(server, disk) -> {
       w.int(8)
       w.int(server)
       w.bytes(disk)
+    }
+    Added(address) -> {
+      w.int(9)
+      w.text(address)
+    }
+    Leaving(address) -> {
+      w.int(10)
+      w.text(address)
+    }
+    Gone(server) -> {
+      w.int(11)
+      w.int(server)
     }
   }
   w.done()
@@ -519,21 +626,23 @@ fn read(data: Bytes) -> Command? {
     r.int()
     change = Left(lock, r.n)
   } else if kind == 7 {
-    var disks: List[Bytes] = []
-    r.int()
-    for _ in 0..r.n {
-      r.bytes()
-      if r.bad {
-        return none
-      }
-      disks.push(r.b)
-    }
-    change = Formed(disks)
+    let m = read_members(r)
+    r = m.rest
+    change = Formed(m.all)
   } else if kind == 8 {
     r.int()
     let server = r.n
     r.bytes()
     change = Replaced(server, r.b)
+  } else if kind == 9 {
+    r.bytes()
+    change = Added(r.text())
+  } else if kind == 10 {
+    r.bytes()
+    change = Leaving(r.text())
+  } else if kind == 11 {
+    r.int()
+    change = Gone(r.n)
   } else if kind != 2 {
     return none
   }
