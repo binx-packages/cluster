@@ -75,6 +75,7 @@ type Raft {
   next: List[Int] = []
   matched: List[Int] = []
   busy: List[Int] = [] // entries were sent: ticks to wait for the answer before sending them again
+  told: List[Int] = [] // how far changes count, as each server was last told
   heard: List[Bool] = []
   rounds: List[Int] = [] // the last round each server answered
   round: Int = 0
@@ -144,7 +145,7 @@ type Raft {
       }
       return
     }
-    if self.quiet >= self.wait and self.voter {
+    if (self.quiet >= self.wait or self.size == 1) and self.voter {
       self.ask()
     }
   }
@@ -294,6 +295,7 @@ type Raft {
     self.next = List.filled(self.size, self.last() + 1)
     self.matched = List.filled(self.size, 0)
     self.busy = List.filled(self.size, 0)
+    self.told = List.filled(self.size, 0)
     self.rounds = List.filled(self.size, 0)
     self.round = 0
     self.heard = List.filled(self.size, false)
@@ -328,6 +330,7 @@ type Raft {
 
   var fn send_entries(self, to: Int) {
     self.busy[to] = self.election
+    self.told[to] = self.commit
     let before = self.next[to] - 1
     if before < self.base {
       // It misses entries that are only in the snapshot by now.
@@ -411,7 +414,7 @@ type Raft {
       self.busy[who] = 0
       self.next[who] = m.index < self.matched[who] ? self.matched[who] + 1 : m.index + 1
     }
-    if self.busy[who] == 0 and self.next[who] <= self.last() {
+    if self.busy[who] == 0 and (self.next[who] <= self.last() or self.told[who] < self.commit) {
       self.send_entries(who)
     }
   }

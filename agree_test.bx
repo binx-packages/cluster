@@ -440,3 +440,19 @@ fn test_a_new_disk_starts_from_nothing() {
   other.renew(1) // only a leader keeps count
   assert_eq(other.matched.len(), 0)
 }
+
+// Whoever answers after a change started to count hears that at once, not
+// at the next sign of life.
+fn test_the_slower_one_hears_what_counts() {
+  var r = leading()
+  r.propose(b("latte"))
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 1, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.commit, 2)
+  r.out = []
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.out.len(), 1)
+  assert_eq(r.out[0].commit, 2)
+  r.out = []
+  r.receive(agree.Message(kind: agree.AppendAnswer, from: 2, to: 0, term: 1, ok: true, index: 2))
+  assert_eq(r.out.len(), 0)
+}

@@ -440,7 +440,7 @@ type Engine {
     }
     let again = self.now - 10 * self.setup.tick
     if not self.state.sessions.has(self.session) {
-      if self.opened < again {
+      if self.opened < again and self.stopping.len() == 0 {
         self.opened = self.now
         self.forward(self.command(0, state.Opened(self.setup.me)))
       }

@@ -303,3 +303,277 @@ fn test_a_lock_moves_only_after_its_holder_gave_it_up() -> ! {
   assert(lost >= 0 and given > lost, "lost at {lost}, given at {given}")
   assert(next > mine.token)
 }
+
+// ================================================================ what goes wrong
+
+fn test_a_server_that_missed_a_lot_gets_a_snapshot() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let away = w.other()
+  let me = w.leader()
+  let gone: Channel[state.Answer!] = channel(1)
+  w.put(me, "old", "tea", gone)
+  w = w.run(400)
+  let watch: Channel[state.Event] = channel()
+  w.tell(away, engine.Watch("carts", 1, watch))
+  w.cut[away] = true
+  w.tell(me, engine.Change(state.Removed("carts", "old", 0), w.now + 3_000, channel(1)))
+  for i in 0..80 {
+    w.put(me, "k{i % 7}", "v{i}", channel(1))
+    w = w.run(40)
+  }
+  w = w.run(1_000)
+  assert(w.servers[me].raft.base > 0, "no snapshot")
+  w.cut[away] = false
+  w = w.run(4_000)
+  assert_eq(w.servers[away].state.maps, w.servers[me].state.maps)
+
+  // Who watches hears about all of it.
+  var removed = 0
+  var put = 0
+  while true {
+    match watch.receive_within(0) {
+      Message(e) -> match e.item {
+        some(_) -> {
+          put += 1
+        }
+        none -> {
+          removed += 1
+        }
+      }
+      _ -> {
+        break
+      }
+    }
+  }
+  assert_eq(removed, 1)
+  assert(put >= 7, "{put}")
+  w.tell(away, engine.Unwatch(1))
+  assert_eq(w.servers[away].watchers.len(), 0)
+
+  // And after a restart the snapshot is read from the disk.
+  w.up[me] = false
+  w = w.started(me)
+  assert((w.servers[me].state.maps["carts"] ?? {}).len() > 0)
+  w = w.run(4_000)
+  assert_eq(w.servers[away].state.maps, w.servers[me].state.maps)
+}
+
+fn test_a_lost_disk() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let who = w.other()
+  let me = w.leader()
+  w.put(me, "ana", "latte", channel(1))
+  w = w.run(400)
+  w.up[who] = false
+  w = w.run(200)
+  fs.remove_all(w.folders[who])
+  w = w.started(who)
+  assert(w.servers[who].state.disks.len() == 0)
+  w = w.run(8_000)
+  assert_eq(w.servers[who].state.maps, w.servers[me].state.maps)
+  assert_eq(w.servers[who].state.disks[who], w.servers[who].store.disk)
+  assert(w.servers[who].raft.voter)
+
+  // It counts again: with the third one away, changes still happen.
+  w.up[3 - who - me] = false
+  let done: Channel[state.Answer!] = channel(1)
+  w.put(who, "ana", "mocha", done)
+  w = w.run(4_000)
+  assert_eq(answer(done), "ok")
+}
+
+fn test_values_that_go_by_themselves() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let me = w.leader()
+  w.tell(me, engine.Change(state.Put("carts", "ana", "latte".to_bytes(), 0, 1_500), w.now + 3_000, channel(1)))
+  w = w.run(800)
+  assert(has(w, me, "ana"))
+
+  // A new leader gives it the whole time again: never too early.
+  w.up[me] = false
+  for _ in 0..300 {
+    if w.leader() < 0 {
+      w = w.run(STEP)
+    }
+  }
+  let new = w.leader()
+  assert(has(w, new, "ana"))
+  w = w.run(3_000)
+  assert(not has(w, new, "ana"))
+}
+
+fn has(w: World, i: Int, key: String) -> Bool {
+  (w.servers[i].state.maps["carts"] ?? {}).has(key)
+}
+
+fn test_goodbye_gives_the_locks_away_at_once() -> ! {
+  var w = world(3)
+  w = w.run(4_000)
+  let a = w.other()
+  let b = w.leader()
+  let first: Channel[engine.Held!] = channel(1)
+  let second: Channel[engine.Held!] = channel(1)
+  w.lock(a, "invoices", first)
+  w = w.run(400)
+  assert(token(first) > 0)
+  w.lock(b, "invoices", second)
+  w.tell(a, engine.Stop(channel(1)))
+  w = w.run(200)
+  assert(w.servers[a].stopped())
+  assert(token(second) > 0)
+}
+
+fn test_a_lock_nobody_gives_back_in_time() -> ! {
+  var w = world(1)
+  w = w.run(1_000)
+  let first: Channel[engine.Held!] = channel(1)
+  let second: Channel[engine.Held!] = channel(1)
+  w.lock(0, "invoices", first)
+  w = w.run(100)
+  assert(token(first) > 0)
+  w.tell(0, engine.Lock("invoices", w.now + 500, second))
+  w = w.run(1_000)
+  assert_eq(token(second), -1)
+  assert_eq((w.servers[0].state.locks["invoices"] ?? []).len(), 1)
+}
+
+// ================================================================ anything at any time
+
+type Holder {
+  server: Int
+  number: Int
+  token: Int
+  lost: Channel[Bool]
+}
+
+type Tried {
+  key: String
+  answer: Channel[state.Answer!]
+}
+
+fn chance(n: Int) -> Int {
+  crypto.random_bytes(4).uint32_be(0) % n
+}
+
+// Servers crash, are cut off, stand still and lose their disks, never more
+// than one at a time. Whatever happens: what was answered "ok" stays, and
+// a lock has one holder.
+fn mayhem(turns: Int) -> ! {
+  var w = world(3)
+  w = w.run(3_000)
+  var tried: List[Tried] = []
+  var sure: List[String] = []
+  var asked: List[Channel[engine.Held!]] = []
+  var askers: List[Int] = []
+  var holders: List[Holder] = []
+  var best = 0 // the biggest token so far
+  var given = 0
+  var bad = -1 // the server that has a problem now
+  var until = 0
+  for t in 0..turns {
+    if bad < 0 and chance(12) == 0 {
+      bad = chance(3)
+      until = t + 5 + chance(60)
+      if chance(2) == 0 {
+        w.cut[bad] = true
+      } else {
+        w.up[bad] = false
+        // The program died with the server, and so did its locks.
+        holders = without(holders, bad)
+        if chance(3) == 0 {
+          fs.remove_all(w.folders[bad])
+          until = t + 60
+        }
+      }
+    } else if bad >= 0 and t >= until {
+      if w.cut[bad] {
+        w.cut[bad] = false
+      } else {
+        w = w.started(bad)
+      }
+      // Time to come back whole before the next one goes.
+      bad = -1
+      w = w.run(4_000)
+    }
+
+    let i = chance(3)
+    if w.up[i] {
+      if chance(2) == 0 {
+        let a: Channel[state.Answer!] = channel(1)
+        w.put(i, "t{t}", "v", a)
+        tried.push(Tried("t{t}", a))
+      } else {
+        let h: Channel[engine.Held!] = channel(1)
+        w.lock(i, "order-17", h)
+        asked.push(h)
+        askers.push(i)
+      }
+    }
+    w = w.run(20 + 20 * chance(5))
+
+    for x in tried {
+      if answer(x.answer) == "ok" {
+        sure.push(x.key)
+      }
+    }
+    var left: List[Holder] = []
+    for h in holders {
+      if not (h.lost.receive_within(0).value() ?? false) {
+        if chance(4) == 0 {
+          w.tell(h.server, engine.Unlock("order-17", h.number))
+        } else {
+          left.push(h)
+        }
+      }
+    }
+    holders = left
+    for k in 0..asked.len() {
+      match asked[k].receive_within(0) {
+        Message(m) -> match m {
+          ok(h) -> {
+            if w.up[askers[k]] {
+              assert(h.token > best, "token {h.token} after {best}")
+              best = h.token
+              given += 1
+              holders.push(Holder(askers[k], h.number, h.token, h.lost))
+            }
+          }
+          err(_) -> {}
+        }
+        _ -> {}
+      }
+    }
+    assert(holders.len() < 2, "{holders.len()} hold the lock at turn {t}")
+  }
+  if bad >= 0 {
+    w.cut[bad] = false
+    if not w.up[bad] {
+      w = w.started(bad)
+    }
+  }
+  w = w.run(8_000)
+  assert(sure.len() > turns / 8 and given > 2, "only {sure.len()} changes and {given} locks")
+  for i in 0..3 {
+    assert_eq(w.servers[i].state.maps, w.servers[0].state.maps)
+    for key in sure {
+      assert(has(w, i, key), "server {i} lost {key}")
+    }
+  }
+}
+
+fn without(all: List[Holder], server: Int) -> List[Holder] {
+  var left: List[Holder] = []
+  for h in all {
+    if h.server != server {
+      left.push(h)
+    }
+  }
+  left
+}
+
+fn test_whatever_happens() -> ! {
+  mayhem(150)
+}
