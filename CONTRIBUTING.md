@@ -8,7 +8,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes (every line, then 40 random histories in which servers crash, are cut off and come and go; `SEEDS=200 ./test.sh` tries more). A history that fails names its seed: `binx test --seed 17 engine_test.bx` plays it again exactly. Format with `binx fmt`, and say what changed in the README.
+Every change comes with a test, and `./test.sh` passes (every line, then 40 random histories in which servers crash, are cut off and come and go; `SEEDS=200 ./test.sh` tries more). A history that fails names its seed: `binx test --seed 17 tests/engine_test.bx` plays it again exactly. Format with `binx fmt`, and say what changed in the README.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 
