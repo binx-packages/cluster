@@ -1,6 +1,6 @@
-import agree
+import team.agree
 import math
-import wire
+import network.wire
 
 fn random_bytes(max: Int) -> Bytes {
   var b: List[Byte] = []

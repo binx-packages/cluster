@@ -259,7 +259,7 @@ The last line matters: this package is new.
 
 One leader puts every change in a list, and a change counts once more than half of the servers have it on disk. That's the [Raft](https://raft.github.io) algorithm, with the parts its thesis adds: asking before standing for election, reads without writing, snapshots, handing over the lead, and one server at a time in or out.
 
-The code is in small parts: `agree.bx` (which changes count, without disk, network or clock, so it can be tested alone), `store.bx` (the disk), `state.bx` (what the changes mean), `link.bx` (the network), `engine.bx` (the one process that owns them) and `cluster.bx` (what you call).
+The code is in small parts: `team/agree.bx` (which changes count, without disk, network or clock, so it can be tested alone), `team/store.bx` (the disk), `team/state.bx` (what the changes mean), `network/link.bx` (the network), `team/engine.bx` (the one process that owns them) and `cluster.bx` (what you call).
 
 A server's folder has a random name inside. A server that comes back with an empty folder is treated as a new one, because it may have forgotten a vote.
 

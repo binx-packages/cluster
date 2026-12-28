@@ -7,7 +7,7 @@
     - what the core said has to go to the disk is all there is to know.
 */
 
-import agree
+import team.agree
 import math
 
 type World {
@@ -22,7 +22,7 @@ type World {
   said: Int = 0
   busy: Bool = true
 
-  // Keeps what changed, as store.bx does, before anything is sent.
+  // Keeps what changed, as team/store.bx does, before anything is sent.
   var fn keep(self, i: Int) {
     let r = self.servers[i]
     var d = self.disks[i]

@@ -7,11 +7,11 @@
 set -eu
 cd "$(dirname "$0")"
 
-binx test --timeout 120 --coverage --min 100 "$@" *_test.bx
+binx test --timeout 120 --coverage --min 100 "$@" tests/*_test.bx
 
 if [ "$#" -eq 0 ]; then
   binx test --seeds "${SEEDS:-40}" --timeout 120 tests/engine_test.bx
-  binx test --seeds "${SEEDS:-40}" --timeout 120 simulated/machines_test.bx
+  binx test --seeds "${SEEDS:-40}" --timeout 120 tests/simulated/machines_test.bx
   for f in examples/*.bx; do
     binx check "$f"
   done

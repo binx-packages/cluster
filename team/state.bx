@@ -1,5 +1,5 @@
 /*
-  state.bx: what the list of changes adds up to: the shared maps, the locks,
+  team/state.bx: what the list of changes adds up to: the shared maps, the locks,
   and which servers are there.
 
   Every server applies the same changes in the same order, so all end up
@@ -12,7 +12,7 @@
   answer. When a session ends, its locks go to the next in line.
 */
 
-import wire
+import network.wire
 
 let MOST = 60 // servers in one team
 

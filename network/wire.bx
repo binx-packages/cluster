@@ -1,12 +1,12 @@
 /*
-  wire.bx: messages and entries as bytes, for the network and the disk.
+  network/wire.bx: messages and entries as bytes, for the network and the disk.
 
   Numbers take 7 bits a byte, lowest first, so small ones take one byte.
   A Reader that runs past the end remembers it (`bad`) instead of failing at
   each step: whoever reads checks once, at the end.
 */
 
-import agree
+import team.agree
 
 type Writer {
   out: List[Byte] = []

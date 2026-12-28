@@ -1,5 +1,5 @@
 /*
-  link.bx: how one server talks to another.
+  network/link.bx: how one server talks to another.
 
   Each server connects to each of the others, and sends on the connection it
   made. First both prove they know the team's key, without saying it:
@@ -22,7 +22,7 @@
 import crypto
 import net
 import time
-import wire
+import network.wire
 
 let HELLO_MAX = 8_192 // bytes a stranger may send
 let VERSION = 1

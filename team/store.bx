@@ -1,5 +1,5 @@
 /*
-  store.bx: what a server keeps on disk, so that it can restart without
+  team/store.bx: what a server keeps on disk, so that it can restart without
   forgetting a vote or a change it said yes to.
 
   Two files in one folder:
@@ -15,11 +15,11 @@
   and this server must not go on as if it knew everything.
 */
 
-import agree
+import team.agree
 import crypto
 import fs
 import gzip
-import wire
+import network.wire
 
 // The first byte of a record says what it is.
 let HEAD = 1 // the folder, and where the log starts

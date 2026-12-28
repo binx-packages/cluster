@@ -1,6 +1,6 @@
 /*
-  engine.bx: one server of a team. A single process owns everything it
-  knows (agree.bx, state.bx, store.bx), and takes what happens one after
+  team/engine.bx: one server of a team. A single process owns everything it
+  knows (team/agree.bx, team/state.bx, team/store.bx), and takes what happens one after
   another from its inbox: messages from the others, requests from this
   program, and time.
 
@@ -16,13 +16,13 @@
   answer comes; the change's number makes sure it's done once.
 */
 
-import agree
+import team.agree
 import crypto
-import link
-import state
-import store
+import network.link
+import team.state
+import team.store
 import time
-import wire
+import network.wire
 
 type Setup {
   team: String

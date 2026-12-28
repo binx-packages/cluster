@@ -1,8 +1,8 @@
 import crypto
-import link
+import network.link
 import net
 import time
-import wire
+import network.wire
 
 fn b(s: String) -> Bytes {
   s.to_bytes()

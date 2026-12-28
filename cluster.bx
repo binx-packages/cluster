@@ -12,20 +12,20 @@
   than half of them are there and reach each other, everything works; when
   too few are left, calls fail instead of guessing.
 
-  The parts: agree.bx (which changes count, in which order), store.bx (the
-  disk), state.bx (what the changes mean), link.bx (the network) and
-  engine.bx (the process that owns them).
+  The parts: team/agree.bx (which changes count, in which order), team/store.bx (the
+  disk), team/state.bx (what the changes mean), network/link.bx (the network) and
+  team/engine.bx (the process that owns them).
 */
 
 import crypto
-import engine
+import team.engine
 import env
 import json
-import link
+import network.link
 import net
 import os
 import process
-import state
+import team.state
 import time
 
 let FOREVER = 9_000_000_000_000_000

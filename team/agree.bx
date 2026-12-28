@@ -1,5 +1,5 @@
 /*
-  agree.bx: how servers agree on one list of changes, in one order (Raft,
+  team/agree.bx: how servers agree on one list of changes, in one order (Raft,
   as etcd and Consul do it).
 
   One server leads. It sends each change to the others, and a change counts

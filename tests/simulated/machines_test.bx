@@ -5,7 +5,7 @@
   makes their disks stand still.
   In the middle of it a fourth one joins, and the second one is taken out:
 
-    binx test --seeds 50 simulated/machines_test.bx
+    binx test --seeds 50 tests/simulated/machines_test.bx
 
   Only under a seed: ../test.sh runs it that way.
 */

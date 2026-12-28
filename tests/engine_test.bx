@@ -3,12 +3,12 @@
   moves: links are cut, servers crash, stand still and lose their disks.
 */
 
-import agree
-import engine
+import team.agree
+import team.engine
 import fs
-import link
+import network.link
 import process
-import state
+import team.state
 import time
 import crypto
 

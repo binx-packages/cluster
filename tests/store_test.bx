@@ -1,7 +1,7 @@
-import agree
+import team.agree
 import fs
 import math
-import store
+import team.store
 
 fn folder(name: String) -> String! {
   let f = "{fs.temp_dir()}/{name}"
